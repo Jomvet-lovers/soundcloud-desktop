@@ -4751,7 +4751,6 @@ dependencies = [
 [[package]]
 name = "sc-fingerprint"
 version = "0.1.0"
-source = "git+https://github.com/zxcloli666/SoundCloud-Backend?tag=v8.5.8#a5ec320fb3da42390450805255ff2a045fb4ea68"
 dependencies = [
  "dashmap",
  "once_cell",
