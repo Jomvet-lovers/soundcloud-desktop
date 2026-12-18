@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use warp::http::{HeaderMap, StatusCode};
 use warp::reply::{Reply, Response};
 
 use super::super::DirectState;
+use super::super::sc::{SC_API, id_of};
 use super::normalize::*;
-use super::super::sc::{id_of, SC_API};
 
 // ─── helpers ─────────────────────────────────────────────────────────────
 
@@ -331,16 +331,20 @@ pub(crate) async fn merge_local_likes(
 ) -> Vec<Value> {
     let store = s.store_for(owner).await;
     let store = store.lock().await;
+    // Hash sets turn the per-item linear scans (O(n²) with thousands of
+    // likes) into O(n).
+    let unliked: HashSet<&str> = store.unliked_tracks.iter().map(String::as_str).collect();
     items.retain(|t| {
         urn_of(t)
-            .map(|u| !store.is_unliked(&u))
+            .map(|u| !unliked.contains(u.as_str()))
             .unwrap_or(true)
     });
     if page_no == 0 {
+        let existing: HashSet<String> = items.iter().filter_map(urn_of).collect();
         let mut extra: Vec<Value> = store
             .liked_tracks
             .iter()
-            .filter(|t| urn_of(t).map(|u| !items.iter().any(|i| urn_of(i).as_deref() == Some(u.as_str()))).unwrap_or(false))
+            .filter(|t| urn_of(t).map(|u| !existing.contains(&u)).unwrap_or(false))
             .cloned()
             .collect();
         extra.extend(items);
@@ -357,16 +361,18 @@ pub(crate) async fn merge_local_playlist_likes(
 ) -> Vec<Value> {
     let store = s.store_for(owner).await;
     let store = store.lock().await;
+    let unliked: HashSet<&str> = store.unliked_playlists.iter().map(String::as_str).collect();
     items.retain(|p| {
         urn_of(p)
-            .map(|u| !store.is_playlist_unliked(&u))
+            .map(|u| !unliked.contains(u.as_str()))
             .unwrap_or(true)
     });
     if page_no == 0 {
+        let existing: HashSet<String> = items.iter().filter_map(urn_of).collect();
         let mut extra: Vec<Value> = store
             .liked_playlists
             .iter()
-            .filter(|p| urn_of(p).map(|u| !items.iter().any(|i| urn_of(i).as_deref() == Some(u.as_str()))).unwrap_or(false))
+            .filter(|p| urn_of(p).map(|u| !existing.contains(&u)).unwrap_or(false))
             .cloned()
             .collect();
         extra.extend(items);
@@ -388,7 +394,7 @@ pub(crate) fn normalize_sharing(v: Option<&Value>) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cursor_page, is_own_profile, normalize_sharing, user_cursor_path, wrapped_items, SC_API,
+        SC_API, cursor_page, is_own_profile, normalize_sharing, user_cursor_path, wrapped_items,
     };
     use serde_json::json;
 

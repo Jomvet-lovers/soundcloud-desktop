@@ -1,8 +1,11 @@
 import { QueryClientProvider } from '@tanstack/react-query';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { applyAccentVars, applyBgVars, applyPerfMode, applyThemeMode } from './lib/apply-theme';
 import { initAuthBridge } from './lib/auth-session';
 import { setupCacheMaintenance } from './lib/cache';
 import { setApiBase, setServerPorts } from './lib/constants';
@@ -14,7 +17,7 @@ import { initTooltips } from './lib/tooltip';
 import { initTouchInput } from './lib/touch-input';
 import './fonts';
 import './index.css';
-import { useSettingsStore } from './stores/settings';
+import { THEME_MODES, useSettingsStore } from './stores/settings';
 
 // Native webview context menu (Back/Reload/Inspect/…) is not part of the app UI.
 // Keep it off everywhere except text entry, where right-click paste is expected
@@ -63,7 +66,8 @@ function startDeferredRuntime() {
     setupCacheMaintenance();
     void import('./lib/scproxy');
     void import('./lib/tray');
-    void import('./lib/audio');
+    // lib/audio is statically imported by AppShell/NowPlayingBar, so it is
+    // already evaluated with the main bundle — no dynamic import needed here.
     void import('./lib/queue-autopilot').then((m) => m.setupQueueAutopilot());
     void import('./lib/discord');
     void import('./lib/sync-status');
@@ -72,8 +76,6 @@ function startDeferredRuntime() {
 
 async function fixWebviewScale() {
   try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window');
-    const { getCurrentWebview } = await import('@tauri-apps/api/webview');
     const monitorScale = await getCurrentWindow().scaleFactor();
     const webviewDpr = window.devicePixelRatio;
     if (monitorScale > 1 && webviewDpr < monitorScale * 0.8) {
@@ -82,9 +84,22 @@ async function fixWebviewScale() {
   } catch {}
 }
 
+/** Apply the persisted theme before the first React paint, so a light-theme
+ *  user never sees a dark flash while ThemeProvider's effects run. */
+function applyStoredTheme() {
+  const s = useSettingsStore.getState();
+  applyPerfMode(s.perfMode);
+  applyThemeMode(s.themeMode);
+  applyAccentVars(s.accentColor);
+  const bg = (THEME_MODES[s.themeMode] ?? THEME_MODES.dark).bg;
+  applyBgVars(bg);
+  document.documentElement.style.backgroundColor = bg;
+}
+
 async function bootstrap() {
   await fixWebviewScale();
   await useSettingsStore.persist.rehydrate();
+  applyStoredTheme();
 
   const [staticPort, proxyPort, apiPort] =
     await invoke<[number, number, number]>('get_server_ports');

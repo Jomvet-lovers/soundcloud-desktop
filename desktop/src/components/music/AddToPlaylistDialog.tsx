@@ -146,18 +146,16 @@ const CreatePlaylistForm = React.memo(function CreatePlaylistForm({
 
 /* ── Main Dialog ─────────────────────────────────────────────── */
 
-export const AddToPlaylistDialog = React.memo(function AddToPlaylistDialog({
+/** Dialog body — mounted only while the modal is actually open (ModalContent
+ *  returns null when closed), so the hundreds of dialogs sitting on track cards
+ *  and rows no longer create a TanStack Query observer each until opened. */
+const AddToPlaylistBody = React.memo(function AddToPlaylistBody({
   trackUrns,
-  children,
-  open: openProp,
-  onOpenChange,
-}: AddToPlaylistDialogProps) {
-  const [internalOpen, setInternalOpen] = useState(false);
-  const open = openProp ?? internalOpen;
-  const setOpen = (v: boolean) => {
-    setInternalOpen(v);
-    onOpenChange?.(v);
-  };
+  onClose,
+}: {
+  trackUrns: string[];
+  onClose: () => void;
+}) {
   const [showCreate, setShowCreate] = useState(false);
   const { playlists, isLoading } = useMyPlaylists();
   const addToPlaylist = useAddToPlaylist();
@@ -252,7 +250,7 @@ export const AddToPlaylistDialog = React.memo(function AddToPlaylistDialog({
 
     if (newUrns.length === 0) {
       toast.info('Already in playlist');
-      setOpen(false);
+      onClose();
       return;
     }
 
@@ -261,7 +259,7 @@ export const AddToPlaylistDialog = React.memo(function AddToPlaylistDialog({
       {
         onSuccess: () => {
           toast.success('Added to playlist');
-          setOpen(false);
+          onClose();
         },
         onError: (e) => {
           // ApiError message is `API <status>: <json body>` — surface the
@@ -286,85 +284,100 @@ export const AddToPlaylistDialog = React.memo(function AddToPlaylistDialog({
     );
   };
 
-  const handleOpenChange = (v: boolean) => {
-    setOpen(v);
-    if (!v) setShowCreate(false);
-  };
+  return (
+    <ModalContent size="sm" showClose={false} zClass="z-[90]">
+      {/* Header */}
+      <div className="flex items-center justify-between px-5 pt-5 pb-3">
+        <ModalTitle className="text-[15px] font-bold text-white/90 flex items-center gap-2">
+          <ListPlus size={18} />
+          {'Add to playlist'}
+        </ModalTitle>
+        <ModalDescription className="sr-only">
+          Choose a playlist for the selected track.
+        </ModalDescription>
+        <ModalClose className="w-7 h-7 rounded-lg flex items-center justify-center text-white/30 hover:text-white/70 hover:bg-white/[0.08] transition-all">
+          <X size={14} />
+        </ModalClose>
+      </div>
+
+      {/* New playlist button / form */}
+      {showCreate ? (
+        <CreatePlaylistForm
+          trackUrns={trackUrns}
+          onCreated={() => {
+            setShowCreate(false);
+            onClose();
+          }}
+        />
+      ) : (
+        <div className="px-3 pb-2">
+          <button
+            type="button"
+            onClick={() => setShowCreate(true)}
+            className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-white/[0.06] transition-all duration-200 text-left"
+          >
+            <div className="w-10 h-10 rounded-lg flex items-center justify-center bg-accent/10 ring-1 ring-accent/20">
+              <Plus size={18} className="text-accent" />
+            </div>
+            <span className="text-[13px] font-medium text-accent">{'New playlist'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Divider */}
+      <div className="h-px bg-white/[0.04] mx-5" />
+
+      {/* Playlist list — this is the scroll container. `grow` (flex-basis auto)
+          keeps the rows' natural height while the card is uncapped, and
+          `min-h-0` lets it shrink into the remaining card height and scroll
+          once the card hits its viewport cap. */}
+      <div className="px-3 py-2 pb-4 overflow-y-auto grow min-h-0">
+        {isLoading ? (
+          <div className="flex justify-center py-10">
+            <Loader2 size={20} className="animate-spin text-white/20" />
+          </div>
+        ) : playlists.length === 0 ? (
+          <div className="py-10 text-center text-[13px] text-white/25">{'No playlists found'}</div>
+        ) : (
+          <div className="space-y-0.5">
+            {playlists.map((p) => (
+              <PlaylistOption
+                key={p.urn}
+                playlist={p}
+                onSelect={handleSelect}
+                loading={addToPlaylist.isPending || !!loadingPlaylistUrns[p.urn]}
+                containsAll={playlistMembership.get(p.urn)?.containsAll ?? false}
+                containsSome={playlistMembership.get(p.urn)?.containsSome ?? false}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    </ModalContent>
+  );
+});
+
+export const AddToPlaylistDialog = React.memo(function AddToPlaylistDialog({
+  trackUrns,
+  children,
+  open: openProp,
+  onOpenChange,
+}: AddToPlaylistDialogProps) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = openProp ?? internalOpen;
+  const handleOpenChange = useCallback(
+    (v: boolean) => {
+      if (openProp === undefined) setInternalOpen(v);
+      onOpenChange?.(v);
+    },
+    [openProp, onOpenChange],
+  );
+  const handleClose = useCallback(() => handleOpenChange(false), [handleOpenChange]);
 
   return (
     <Modal open={open} onOpenChange={handleOpenChange}>
       {children && <ModalTrigger asChild>{children}</ModalTrigger>}
-      <ModalContent size="sm" showClose={false} zClass="z-[90]">
-        {/* Header */}
-        <div className="flex items-center justify-between px-5 pt-5 pb-3">
-          <ModalTitle className="text-[15px] font-bold text-white/90 flex items-center gap-2">
-            <ListPlus size={18} />
-            {'Add to playlist'}
-          </ModalTitle>
-          <ModalDescription className="sr-only">
-            Choose a playlist for the selected track.
-          </ModalDescription>
-          <ModalClose className="w-7 h-7 rounded-lg flex items-center justify-center text-white/30 hover:text-white/70 hover:bg-white/[0.08] transition-all">
-            <X size={14} />
-          </ModalClose>
-        </div>
-
-        {/* New playlist button / form */}
-        {showCreate ? (
-          <CreatePlaylistForm
-            trackUrns={trackUrns}
-            onCreated={() => {
-              setShowCreate(false);
-              setOpen(false);
-            }}
-          />
-        ) : (
-          <div className="px-3 pb-2">
-            <button
-              type="button"
-              onClick={() => setShowCreate(true)}
-              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-white/[0.06] transition-all duration-200 text-left"
-            >
-              <div className="w-10 h-10 rounded-lg flex items-center justify-center bg-accent/10 ring-1 ring-accent/20">
-                <Plus size={18} className="text-accent" />
-              </div>
-              <span className="text-[13px] font-medium text-accent">{'New playlist'}</span>
-            </button>
-          </div>
-        )}
-
-        {/* Divider */}
-        <div className="h-px bg-white/[0.04] mx-5" />
-
-        {/* Playlist list — this is the scroll container. `grow` (flex-basis auto)
-            keeps the rows' natural height while the card is uncapped, and
-            `min-h-0` lets it shrink into the remaining card height and scroll
-            once the card hits its viewport cap. */}
-        <div className="px-3 py-2 pb-4 overflow-y-auto grow min-h-0">
-          {isLoading ? (
-            <div className="flex justify-center py-10">
-              <Loader2 size={20} className="animate-spin text-white/20" />
-            </div>
-          ) : playlists.length === 0 ? (
-            <div className="py-10 text-center text-[13px] text-white/25">
-              {'No playlists found'}
-            </div>
-          ) : (
-            <div className="space-y-0.5">
-              {playlists.map((p) => (
-                <PlaylistOption
-                  key={p.urn}
-                  playlist={p}
-                  onSelect={handleSelect}
-                  loading={addToPlaylist.isPending || !!loadingPlaylistUrns[p.urn]}
-                  containsAll={playlistMembership.get(p.urn)?.containsAll ?? false}
-                  containsSome={playlistMembership.get(p.urn)?.containsSome ?? false}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      </ModalContent>
+      <AddToPlaylistBody trackUrns={trackUrns} onClose={handleClose} />
     </Modal>
   );
 });

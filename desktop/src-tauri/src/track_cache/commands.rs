@@ -119,8 +119,18 @@ pub fn track_is_cached(urn: String, state: State<'_, TrackCacheState>) -> bool {
 }
 
 #[tauri::command]
-pub fn track_transcode_status(state: State<'_, TrackCacheState>) -> TranscodeStatus {
-    state.transcode_status()
+pub async fn track_transcode_status(
+    state: State<'_, TrackCacheState>,
+) -> Result<TranscodeStatus, String> {
+    // Status walks all three cache dirs; keep that filesystem scan off the
+    // main/IPC thread.
+    let worker = state.inner().clone();
+    let fallback = worker.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || worker.transcode_status())
+            .await
+            .unwrap_or_else(|_| fallback.transcode_status()),
+    )
 }
 
 /// Retry the ffmpeg acquisition after a failed first-run download and return
@@ -130,20 +140,36 @@ pub async fn track_transcode_retry(
     state: State<'_, TrackCacheState>,
 ) -> Result<TranscodeStatus, String> {
     state.retry_ffmpeg().await;
-    Ok(state.transcode_status())
+    let worker = state.inner().clone();
+    tokio::task::spawn_blocking(move || worker.transcode_status())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn track_get_cache_path(urn: String, state: State<'_, TrackCacheState>) -> Option<String> {
-    state.get_cache_path(&urn)
-}
-
-#[tauri::command]
-pub fn track_get_cache_info(
+pub async fn track_get_cache_path(
     urn: String,
     state: State<'_, TrackCacheState>,
-) -> Option<TrackCacheEntry> {
-    state.get_cache_entry(&urn)
+) -> Result<Option<String>, String> {
+    let worker = state.inner().clone();
+    Ok(
+        tokio::task::spawn_blocking(move || worker.get_cache_path(&urn))
+            .await
+            .unwrap_or(None),
+    )
+}
+
+#[tauri::command]
+pub async fn track_get_cache_info(
+    urn: String,
+    state: State<'_, TrackCacheState>,
+) -> Result<Option<TrackCacheEntry>, String> {
+    let worker = state.inner().clone();
+    Ok(
+        tokio::task::spawn_blocking(move || worker.get_cache_entry(&urn))
+            .await
+            .unwrap_or(None),
+    )
 }
 
 #[tauri::command]
@@ -203,38 +229,70 @@ pub async fn track_preload(
 }
 
 #[tauri::command]
-pub fn track_cache_size(state: State<'_, TrackCacheState>) -> u64 {
-    state.cache_size()
+pub async fn track_cache_size(state: State<'_, TrackCacheState>) -> Result<u64, String> {
+    let worker = state.inner().clone();
+    Ok(tokio::task::spawn_blocking(move || worker.cache_size())
+        .await
+        .unwrap_or(0))
 }
 
 #[tauri::command]
-pub fn track_liked_cache_size(state: State<'_, TrackCacheState>) -> u64 {
-    state.liked_cache_size()
+pub async fn track_liked_cache_size(state: State<'_, TrackCacheState>) -> Result<u64, String> {
+    let worker = state.inner().clone();
+    Ok(
+        tokio::task::spawn_blocking(move || worker.liked_cache_size())
+            .await
+            .unwrap_or(0),
+    )
 }
 
 #[tauri::command]
-pub fn track_clear_cache(state: State<'_, TrackCacheState>) {
-    state.clear_cache();
+pub async fn track_clear_cache(state: State<'_, TrackCacheState>) -> Result<(), String> {
+    let worker = state.inner().clone();
+    let _ = tokio::task::spawn_blocking(move || worker.clear_cache()).await;
+    Ok(())
 }
 
 #[tauri::command]
-pub fn track_remove_cached(urn: String, state: State<'_, TrackCacheState>) -> bool {
-    state.remove_cached(&urn)
+pub async fn track_remove_cached(
+    urn: String,
+    state: State<'_, TrackCacheState>,
+) -> Result<bool, String> {
+    let worker = state.inner().clone();
+    Ok(
+        tokio::task::spawn_blocking(move || worker.remove_cached(&urn))
+            .await
+            .unwrap_or(false),
+    )
 }
 
 #[tauri::command]
-pub fn track_clear_liked_cache(state: State<'_, TrackCacheState>) {
-    state.clear_liked_cache();
+pub async fn track_clear_liked_cache(state: State<'_, TrackCacheState>) -> Result<(), String> {
+    let worker = state.inner().clone();
+    let _ = tokio::task::spawn_blocking(move || worker.clear_liked_cache()).await;
+    Ok(())
 }
 
 #[tauri::command]
-pub fn track_list_cached(state: State<'_, TrackCacheState>) -> Vec<String> {
-    state.list_cached_urns()
+pub async fn track_list_cached(state: State<'_, TrackCacheState>) -> Result<Vec<String>, String> {
+    let worker = state.inner().clone();
+    Ok(
+        tokio::task::spawn_blocking(move || worker.list_cached_urns())
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 #[tauri::command]
-pub fn track_cache_inventory(state: State<'_, TrackCacheState>) -> Vec<CacheInventoryEntry> {
-    state.cache_inventory()
+pub async fn track_cache_inventory(
+    state: State<'_, TrackCacheState>,
+) -> Result<Vec<CacheInventoryEntry>, String> {
+    let worker = state.inner().clone();
+    Ok(
+        tokio::task::spawn_blocking(move || worker.cache_inventory())
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 #[tauri::command]

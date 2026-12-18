@@ -12,7 +12,9 @@ use crate::audio::decode::{
 };
 use crate::audio::state::AudioState;
 use crate::audio::stream_buffer::StreamBuffer;
-use crate::audio::types::{AudioLoadResult, MediaCmd, EQ_BANDS, STALL_SUPPRESS_MS, TICK_INTERVAL_MS};
+use crate::audio::types::{
+    AudioLoadResult, EQ_BANDS, MediaCmd, STALL_SUPPRESS_MS, TICK_INTERVAL_MS,
+};
 
 const ENDED_SUPPRESS_MS: u64 = 1200;
 /// Cap on the prefix decoded for the loudness gain when playback starts on a
@@ -457,15 +459,9 @@ pub fn finalize_stream(
     normalization_cache_dir: Option<PathBuf>,
     normalization_cache_key: Option<String>,
 ) -> bool {
-    // Hold the session slot across the whole swap: a concurrent load/stop takes
-    // the same lock before installing its own source, so nothing can slip in
-    // between the identity check and the rebuild.
-    let mut slot = state.stream.lock().unwrap();
-    match slot.as_ref() {
-        Some(active) if Arc::ptr_eq(active, stream) => {}
-        _ => return false,
-    }
-
+    // Loudness analysis decodes up to 30 s of audio: run it before taking the
+    // session lock so stop()/begin_stream()/is_active_stream() are not blocked
+    // behind it. The active-session identity is re-checked under the lock below.
     let normalization_gain = if state.normalization_enabled.load(Ordering::Relaxed) {
         resolve_normalization_gain(
             &bytes,
@@ -476,6 +472,15 @@ pub fn finalize_stream(
     } else {
         1.0
     };
+
+    // Hold the session slot across the swap: a concurrent load/stop takes
+    // the same lock before installing its own source, so nothing can slip in
+    // between the identity check and the rebuild.
+    let mut slot = state.stream.lock().unwrap();
+    match slot.as_ref() {
+        Some(active) if Arc::ptr_eq(active, stream) => {}
+        _ => return false,
+    }
     *state.source_bytes.lock().unwrap() = Some(bytes);
     *state.normalization_gain.lock().unwrap() = normalization_gain;
     let rebuilt = reload_current_track(state).is_ok();
@@ -556,6 +561,13 @@ fn rebuild_from_stream(
     Ok(())
 }
 
+/// One shared HTTP client for URL loads: building a fresh client per load threw
+/// away the connection pool/TLS session on every track switch.
+fn shared_http_client() -> &'static wreq::Client {
+    static CLIENT: std::sync::OnceLock<wreq::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(wreq::Client::new)
+}
+
 pub async fn load_url(
     url: String,
     session_id: Option<String>,
@@ -567,7 +579,7 @@ pub async fn load_url(
 ) -> Result<AudioLoadResult, String> {
     let generation = state.load_gen.load(Ordering::Relaxed);
 
-    let client = wreq::Client::new();
+    let client = shared_http_client();
     let retry_delays = [300u64, 800, 2000];
     let mut last_err = String::new();
     let mut bytes: Vec<u8> = Vec::new();
@@ -753,21 +765,22 @@ pub fn seek_to(state: &AudioState, position: f64) -> Result<(), String> {
     // For position 0, always recreate the player to avoid decoder state issues
     if position > 0.0 {
         if let Some(player) = &current
-            && player.try_seek(target).is_ok() {
-                // Rebase only while this player is still the installed one; a
-                // load or stop may have swapped it while the seek was running.
-                let still_current = state
-                    .player
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|installed| Arc::ptr_eq(installed, player));
-                if still_current {
-                    state.ended_notified.store(false, Ordering::Relaxed);
-                    set_pos_anchor(state, position, output_target);
-                }
-                return Ok(());
+            && player.try_seek(target).is_ok()
+        {
+            // Rebase only while this player is still the installed one; a
+            // load or stop may have swapped it while the seek was running.
+            let still_current = state
+                .player
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|installed| Arc::ptr_eq(installed, player));
+            if still_current {
+                state.ended_notified.store(false, Ordering::Relaxed);
+                set_pos_anchor(state, position, output_target);
             }
+            return Ok(());
+        }
     }
 
     let bytes = state.source_bytes.lock().unwrap().clone();
@@ -983,8 +996,8 @@ pub async fn preview_play(
         let path = path.clone();
         move || std::fs::read(&path).map_err(|e| format!("Failed to read {}: {}", path, e))
     })
-        .await
-        .map_err(|e| format!("preview read task failed: {e}"))??;
+    .await
+    .map_err(|e| format!("preview read task failed: {e}"))??;
 
     let mixer = state.mixer.lock().unwrap().clone();
     let eq_params = state.eq_params.clone();
@@ -1013,8 +1026,8 @@ pub async fn preview_play(
         )
         .map(|(player, _)| player)
     })
-        .await
-        .map_err(|e| format!("preview decode task failed: {e}"))??;
+    .await
+    .map_err(|e| format!("preview decode task failed: {e}"))??;
     player.play();
 
     let mut preview = state.preview.lock().unwrap();

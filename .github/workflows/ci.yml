@@ -69,10 +69,8 @@ jobs:
         with:
           workspaces: desktop/src-tauri -> target
 
-      - name: Cargo check
-        working-directory: desktop/src-tauri
-        run: cargo check --locked
-
+      # `clippy --all-targets` type-checks the lib, binary and tests, so a
+      # separate `cargo check` pass before it was duplicate work.
       # Correctness lints only: the tree still carries pre-existing style and
       # dead-code warnings, so `-D warnings` would never be green.
       - name: Cargo clippy

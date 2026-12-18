@@ -7,24 +7,23 @@
 
 pub(super) mod hls;
 
-use bytes::Bytes;
-use futures_util::StreamExt;
-use wreq::Client;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
-use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::audio::stream_buffer::StreamBuffer;
 use crate::rt::AppHandle;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
+use wreq::Client;
 
 use crate::app::diagnostics::log_native;
 use hls::{download_hls_full, download_progressive};
 
 const SC_BASE_URL: &str = "https://soundcloud.com";
 const SC_API_V2: &str = "https://api-v2.soundcloud.com";
-const SC_USER_AGENT: &str =
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+const SC_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
 /// Preset preference, best quality first. The AAC HLS stream (`aac_160k`) is
 /// both the best anon quality and the only one that remuxes into the m4a cache
@@ -598,26 +597,22 @@ impl AnonClient {
         self.coalesced_refresh().await
     }
 
-    /// The gate exists so a burst of parallel tracks does not cause N visits to the
-    /// homepage. The cache is NOT touched here — the caller decides.
+    /// The gate exists so a burst of parallel tracks does not cause N visits to
+    /// the homepage. Hold the gate across the fetch so concurrent callers wait
+    /// and then reuse the freshly cached id instead of each fetching the page.
     async fn coalesced_refresh(&self) -> Result<String, String> {
+        let mut gate = self.refresh_gate.lock().await;
+        if let Some(last) = *gate
+            && last.elapsed() < CLIENT_ID_MIN_REFRESH
+            && let Some(id) = self.client_id.read().await.clone()
         {
-            let gate = self.refresh_gate.lock().await;
-            if let Some(last) = *gate
-                && last.elapsed() < CLIENT_ID_MIN_REFRESH
-                && let Some(id) = self.client_id.read().await.clone()
-            {
-                return Ok(id);
-            }
+            return Ok(id);
         }
 
-        // Release the gate BEFORE going to the network: otherwise all waiting competitors
-        // block for the duration of the homepage fetch instead of seeing
-        // the already prepared fresh id.
         let client_id = self.fetch_client_id().await?;
-
         *self.client_id.write().await = Some(client_id.clone());
-        *self.refresh_gate.lock().await = Some(Instant::now());
+        *gate = Some(Instant::now());
+        drop(gate);
         self.log("INFO", "refreshed public client_id".to_string());
         Ok(client_id)
     }
@@ -678,7 +673,10 @@ impl AnonClient {
         };
         let target = build_transcoding_target(transcoding_url, &client_id, track_authorization);
 
-        match self.fetch_json::<TranscodingResolveResponse>(&target, token).await {
+        match self
+            .fetch_json::<TranscodingResolveResponse>(&target, token)
+            .await
+        {
             Ok(r) => Ok(r.url),
             // Only 401/403/429 are fixed by changing client_id. A 404 on a preset
             // (`abr_sq` 404s on most tracks) is a final answer;
@@ -788,7 +786,8 @@ fn all_candidates_gone(errors: &[String]) -> bool {
 fn extract_client_id_from_hydration(html: &str) -> Option<String> {
     static PATTERN: &str =
         r#""hydratable"\s*:\s*"apiClient"\s*,\s*"data"\s*:\s*\{\s*"id"\s*:\s*"([^"]+)""#;
-    let re = regex::Regex::new(PATTERN).ok()?;
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(PATTERN).expect("valid client_id regex"));
     let caps = re.captures(html)?;
     caps.get(1).map(|m| m.as_str().to_string())
 }
@@ -868,12 +867,15 @@ mod tests {
         assert!(is_auth_or_rate_limited("resolve mp3_1_0 failed: HTTP 401"));
         assert!(is_auth_or_rate_limited("get track failed: HTTP 403"));
         assert!(is_auth_or_rate_limited("aac_160k (hls) failed: HTTP 429"));
-        assert!(!is_auth_or_rate_limited("abr_sq (hls) failed: HTTP 404 Not Found"));
-        assert!(!is_auth_or_rate_limited("segment download: request timed out"));
+        assert!(!is_auth_or_rate_limited(
+            "abr_sq (hls) failed: HTTP 404 Not Found"
+        ));
+        assert!(!is_auth_or_rate_limited(
+            "segment download: request timed out"
+        ));
     }
 
-    const PROGRESSIVE_URL: &str =
-        "https://api-v2.soundcloud.com/media/soundcloud:tracks:2028682452/1dc4586b/stream/progressive";
+    const PROGRESSIVE_URL: &str = "https://api-v2.soundcloud.com/media/soundcloud:tracks:2028682452/1dc4586b/stream/progressive";
 
     #[test]
     fn transcoding_target_includes_track_authorization() {

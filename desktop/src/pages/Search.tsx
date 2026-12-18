@@ -1,4 +1,4 @@
-import { type MouseEvent, useEffect, useMemo, useState } from 'react';
+import { type MouseEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { TrackCard } from '../components/music/TrackCard';
@@ -50,7 +50,7 @@ function itemPagePath(item: MixedSelectionItem): string | null {
 }
 
 /** Discover card for a SoundCloud mixed-selection item (mix or artist station). */
-function DiscoverCard({
+const DiscoverCard = memo(function DiscoverCard({
   item,
   busy,
   onPlay,
@@ -142,7 +142,7 @@ function DiscoverCard({
       </p>
     </div>
   );
-}
+});
 
 /** Small list thumbnail with a music-note placeholder when artwork is missing. */
 function RowArt({ src, rounded }: { src: string | null; rounded: 'full' | 'lg' }) {
@@ -177,80 +177,92 @@ export function DiscoverSections() {
   const play = usePlayerStore((s) => s.play);
   const mixed = useDiscoverMixed();
   const selections = mixed.data?.collection ?? [];
+  // Dedupe once per data change (not again on every busy/expand state change)
+  // and keep the play handler stable so memoized cards skip re-rendering.
+  const sections = useMemo(
+    () =>
+      selections
+        .map((sel) => ({ sel, items: dedupeItems(sel.items?.collection ?? []) }))
+        .filter((section) => section.items.length > 0),
+    [selections],
+  );
+  const busyRef = useRef<string | null>(null);
+  busyRef.current = busyUrn;
 
-  const startDiscoverItem = async (item: MixedSelectionItem) => {
-    if (busyUrn) return;
-    const urn = item.urn;
-    if (!urn) return;
+  const startDiscoverItem = useCallback(
+    async (item: MixedSelectionItem) => {
+      if (busyRef.current) return;
+      const urn = item.urn;
+      if (!urn) return;
 
-    // Artists ("Recently Played", "New Music From …") open their profile.
-    if (item.kind === 'user' || urn.startsWith('soundcloud:users:')) {
-      navigate(`/user/${encodeURIComponent(urn)}`);
-      return;
-    }
+      // Artists ("Recently Played", "New Music From …") open their profile.
+      if (item.kind === 'user' || urn.startsWith('soundcloud:users:')) {
+        navigate(`/user/${encodeURIComponent(urn)}`);
+        return;
+      }
 
-    // Artist / track stations -> local radio (SC's station playback API is gone).
-    const stationUser = urn.match(/artist-stations:(\d+)/)?.[1];
-    const stationTrack = urn.match(/track-stations:(\d+)/)?.[1];
-    if (stationUser || stationTrack || item.playlist_type === 'ARTIST_STATION') {
-      if (!stationUser && !stationTrack) return;
-      setBusyUrn(urn);
-      try {
-        let list: Track[] = [];
-        if (stationUser) {
-          const res = await api<PagedResponse<Track>>(
-            `/users/${stationUser}/tracks?limit=50&offset=0`,
-          );
-          list = (res.collection ?? []).filter((track) => track?.urn);
-          for (let i = list.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [list[i], list[j]] = [list[j], list[i]];
+      // Artist / track stations -> local radio (SC's station playback API is gone).
+      const stationUser = urn.match(/artist-stations:(\d+)/)?.[1];
+      const stationTrack = urn.match(/track-stations:(\d+)/)?.[1];
+      if (stationUser || stationTrack || item.playlist_type === 'ARTIST_STATION') {
+        if (!stationUser && !stationTrack) return;
+        setBusyUrn(urn);
+        try {
+          let list: Track[] = [];
+          if (stationUser) {
+            const res = await api<PagedResponse<Track>>(
+              `/users/${stationUser}/tracks?limit=50&offset=0`,
+            );
+            list = (res.collection ?? []).filter((track) => track?.urn);
+            for (let i = list.length - 1; i > 0; i--) {
+              const j = Math.floor(Math.random() * (i + 1));
+              [list[i], list[j]] = [list[j], list[i]];
+            }
+          } else if (stationTrack) {
+            const res = await api<PagedResponse<Track>>(
+              `/tracks/${stationTrack}/related?limit=30&offset=0`,
+            );
+            list = (res.collection ?? []).filter((track) => track?.urn);
           }
-        } else if (stationTrack) {
-          const res = await api<PagedResponse<Track>>(
-            `/tracks/${stationTrack}/related?limit=30&offset=0`,
-          );
-          list = (res.collection ?? []).filter((track) => track?.urn);
+          if (list.length > 0) play(list[0], list);
+        } catch {
+          // Card just stops spinning; keep the page usable.
+        } finally {
+          setBusyUrn(null);
         }
-        if (list.length > 0) play(list[0], list);
-      } catch {
-        // Card just stops spinning; keep the page usable.
-      } finally {
-        setBusyUrn(null);
+        return;
       }
-      return;
-    }
 
-    // SoundCloud system mixes (Your Mix, Daily Drops, Trending, …) play in place.
-    if (urn.startsWith('soundcloud:system-playlists:')) {
-      setBusyUrn(urn);
-      try {
-        const list = await fetchSystemPlaylistTracks(urn);
-        if (list.length > 0) play(list[0], list);
-      } catch {
-        // ignore
-      } finally {
-        setBusyUrn(null);
+      // SoundCloud system mixes (Your Mix, Daily Drops, Trending, …) play in place.
+      if (urn.startsWith('soundcloud:system-playlists:')) {
+        setBusyUrn(urn);
+        try {
+          const list = await fetchSystemPlaylistTracks(urn);
+          if (list.length > 0) play(list[0], list);
+        } catch {
+          // ignore
+        } finally {
+          setBusyUrn(null);
+        }
+        return;
       }
-      return;
-    }
 
-    // Regular SoundCloud playlists/albums open their page.
-    if (urn.startsWith('soundcloud:playlists:')) {
-      navigate(`/playlist/${encodeURIComponent(urn)}`);
-    }
-  };
+      // Regular SoundCloud playlists/albums open their page.
+      if (urn.startsWith('soundcloud:playlists:')) {
+        navigate(`/playlist/${encodeURIComponent(urn)}`);
+      }
+    },
+    [navigate, play],
+  );
 
   return (
     <div className="flex flex-col gap-8">
       {mixed.isLoading ? (
         <p className="text-[13px] text-white/35">{'Loading...'}</p>
-      ) : selections.length === 0 ? (
+      ) : sections.length === 0 ? (
         <p className="text-[13px] text-white/35">{'Start exploring'}</p>
       ) : (
-        selections.map((sel) => {
-          const items = dedupeItems(sel.items?.collection ?? []);
-          if (items.length === 0) return null;
+        sections.map(({ sel, items }) => {
           const isOpen = !!expanded[sel.urn];
           const shown = isOpen ? items : items.slice(0, 10);
           return (
@@ -319,10 +331,23 @@ function SearchResults() {
     });
   };
 
-  const tracks = useSearchDbTracksPage(query, tab === 'tracks' ? page : 0, undefined, sort);
-  const users = useSearchDbUsersPage(query, tab === 'users' ? page : 0);
-  const playlists = useSearchDbPlaylistsPage(query, tab === 'playlists' ? page : 0);
-  const albums = useSearchDbAlbumsPage(query, tab === 'albums' ? page : 0);
+  // Only the visible tab fires a request per debounced query — the other three
+  // used to fetch page 0 on every keystroke just to show a tab count.
+  const tracks = useSearchDbTracksPage(
+    query,
+    tab === 'tracks' ? page : 0,
+    undefined,
+    sort,
+    tab === 'tracks',
+  );
+  const users = useSearchDbUsersPage(query, tab === 'users' ? page : 0, tab === 'users');
+  const playlists = useSearchDbPlaylistsPage(
+    query,
+    tab === 'playlists' ? page : 0,
+    undefined,
+    tab === 'playlists',
+  );
+  const albums = useSearchDbAlbumsPage(query, tab === 'albums' ? page : 0, tab === 'albums');
 
   const tabs = useMemo(
     () =>

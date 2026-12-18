@@ -197,7 +197,11 @@ jobs:
       # BoringSSL (sc-fingerprint) assembles with NASM on Windows; CMake and
       # LLVM (libclang for bindgen) ship with the runner image.
       - name: Install build tools
-        run: choco install nasm -y --no-progress
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+          }
 
       - name: Install frontend dependencies
         working-directory: desktop

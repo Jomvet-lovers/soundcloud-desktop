@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
@@ -19,7 +20,8 @@ pub static STATE: OnceLock<State> = OnceLock::new();
 pub struct ProxyResult {
     pub status: u16,
     pub content_type: String,
-    pub data: Vec<u8>,
+    /// Ref-counted body: cached writes share it instead of cloning the image.
+    pub data: Bytes,
 }
 
 fn cache_key(url: &str) -> String {
@@ -51,7 +53,7 @@ fn sniff_content_type(data: &[u8]) -> &'static str {
     }
 }
 
-async fn write_cached_asset(cache_path: PathBuf, data: Vec<u8>) {
+async fn write_cached_asset(cache_path: PathBuf, data: Bytes) {
     let tmp = PathBuf::from(format!(
         "{}.tmp-{}",
         cache_path.display(),
@@ -73,8 +75,8 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
             return ProxyResult {
                 status: 503,
                 content_type: "text/plain".into(),
-                data: b"not ready".to_vec(),
-            }
+                data: Bytes::from_static(b"not ready"),
+            };
         }
     };
 
@@ -85,8 +87,8 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
             return ProxyResult {
                 status: 400,
                 content_type: "text/plain".into(),
-                data: b"invalid base64".to_vec(),
-            }
+                data: Bytes::from_static(b"invalid base64"),
+            };
         }
     };
 
@@ -96,8 +98,8 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
             return ProxyResult {
                 status: 400,
                 content_type: "text/plain".into(),
-                data: b"invalid payload".to_vec(),
-            }
+                data: Bytes::from_static(b"invalid payload"),
+            };
         }
     };
 
@@ -107,8 +109,8 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
             return ProxyResult {
                 status: 400,
                 content_type: "text/plain".into(),
-                data: b"missing target".to_vec(),
-            }
+                data: Bytes::from_static(b"missing target"),
+            };
         }
     };
     let upstreams = &payload[1..];
@@ -116,7 +118,7 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
         return ProxyResult {
             status: 400,
             content_type: "text/plain".into(),
-            data: b"missing upstream".to_vec(),
+            data: Bytes::from_static(b"missing upstream"),
         };
     }
 
@@ -131,7 +133,7 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
         return ProxyResult {
             status: 403,
             content_type: "text/plain".into(),
-            data: b"whitelisted domain".to_vec(),
+            data: Bytes::from_static(b"whitelisted domain"),
         };
     }
 
@@ -143,7 +145,7 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
         return ProxyResult {
             status: 403,
             content_type: "text/plain".into(),
-            data: b"blocked target".to_vec(),
+            data: Bytes::from_static(b"blocked target"),
         };
     }
 
@@ -157,7 +159,7 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
             return ProxyResult {
                 status: 200,
                 content_type,
-                data,
+                data: Bytes::from(data),
             };
         }
         let _ = fs::remove_file(&cache_path).await;
@@ -168,7 +170,7 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
 
     let encoded_for_header = BASE64.encode(target_url.as_bytes());
     let mut status = 502u16;
-    let mut data: Vec<u8> = Vec::new();
+    let mut data: Bytes = Bytes::new();
 
     for hop in crate::network::edge::expand_upstreams(upstreams) {
         // `direct` = fetch the target ourselves with a browser User-Agent
@@ -205,7 +207,7 @@ pub async fn proxy_request(encoded: &str) -> ProxyResult {
             continue;
         }
         match resp.bytes().await {
-            Ok(b) => data = b.to_vec(),
+            Ok(b) => data = b,
             Err(_) => {
                 hop.note(false);
                 continue;
@@ -301,7 +303,7 @@ pub async fn handle_uri(request: http::Request<Vec<u8>>) -> http::Response<Vec<u
             .header("content-type", &result.content_type)
             .header("cache-control", cache_control_for(result.status))
             .header("access-control-allow-origin", "*")
-            .body(result.data)
+            .body(result.data.to_vec())
             .unwrap();
     }
 
@@ -312,7 +314,7 @@ pub async fn handle_uri(request: http::Request<Vec<u8>>) -> http::Response<Vec<u
         .header("content-type", &result.content_type)
         .header("cache-control", cache_control_for(result.status))
         .header("access-control-allow-origin", "*")
-        .body(result.data)
+        .body(result.data.to_vec())
         .unwrap()
 }
 
@@ -369,7 +371,8 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
                 || v6.is_unspecified()
                 || (seg & 0xffc0) == 0xfe80
                 || (seg & 0xfe00) == 0xfc00
-                || v6.to_ipv4_mapped()
+                || v6
+                    .to_ipv4_mapped()
                     .map(|v4| is_blocked_ip(IpAddr::V4(v4)))
                     .unwrap_or(false)
         }

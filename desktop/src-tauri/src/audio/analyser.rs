@@ -20,11 +20,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rodio::source::SeekError;
-use rodio::Source;
-use rustfft::num_complex::Complex;
-use rustfft::FftPlanner;
 use crate::rt::AppHandle;
+use rodio::Source;
+use rodio::source::SeekError;
+use rustfft::FftPlanner;
+use rustfft::num_complex::Complex;
 use tauri::Emitter;
 
 use crate::audio::types::{ChannelCount, SampleRate};
@@ -94,9 +94,10 @@ impl<S: Source<Item = f32>> Iterator for AnalyserSource<S> {
 
             // try_lock — if FFT thread is reading, just drop this frame.
             if let Ok(mut q) = self.buffer.samples.try_lock() {
+                // One-at-a-time pop instead of a range drain (no memmove of
+                // the whole ring when full — this runs per audio frame).
                 if q.len() >= RING_CAPACITY {
-                    let drop_n = q.len() - RING_CAPACITY + 1;
-                    q.drain(0..drop_n);
+                    q.pop_front();
                 }
                 q.push_back(mono);
             }
@@ -144,6 +145,10 @@ fn run_fft_loop(app: AppHandle, buffer: Arc<AnalyserBuffer>) {
 
     let mut fft_buf = vec![Complex::new(0.0f32, 0.0); FFT_SIZE];
     let mut bins_smooth = vec![0.0f32; NUM_BINS];
+    let mut bins = vec![0.0f32; NUM_BINS];
+    let mut samples_buf = vec![0.0f32; FFT_SIZE];
+    // Reused emit payloads: zero frame and the FFT frame (serde-serializable).
+    let zeros = vec![0.0f32; NUM_BINS];
     let mut silence_skips: u32 = 0;
     let mut prev_emit_was_silent = true;
 
@@ -153,31 +158,38 @@ fn run_fft_loop(app: AppHandle, buffer: Arc<AnalyserBuffer>) {
             break;
         }
 
-        let snapshot: Option<Vec<f32>> = {
+        // Copy the newest FFT_SIZE samples into the reusable buffer instead of
+        // allocating a fresh Vec every ~33 ms.
+        let have_samples = {
             let q = buffer.samples.lock().unwrap();
-            if q.len() < FFT_SIZE {
-                None
+            let len = q.len();
+            if len < FFT_SIZE {
+                false
             } else {
-                let start = q.len() - FFT_SIZE;
-                Some(q.iter().skip(start).copied().collect())
+                let (front, back) = q.as_slices();
+                let from_back = back.len().min(FFT_SIZE);
+                let from_front = FFT_SIZE - from_back;
+                let front_tail = &front[front.len() - from_front..];
+                samples_buf[..from_front].copy_from_slice(front_tail);
+                samples_buf[from_front..].copy_from_slice(&back[back.len() - from_back..]);
+                true
             }
         };
 
-        let Some(samples) = snapshot else {
+        if !have_samples {
             // No fresh samples (paused / loading). After ~4 ticks (~130ms) of
             // silence, emit one zero frame so the canvas can fade out, then go quiet.
             silence_skips = silence_skips.saturating_add(1);
             if !prev_emit_was_silent && silence_skips >= 4 {
-                let zeros = vec![0.0f32; NUM_BINS];
                 let _ = app.emit("audio:fft", &zeros);
                 prev_emit_was_silent = true;
             }
             continue;
-        };
+        }
 
         // Quick silence detection — skip FFT for fully zeroed buffers.
         let mut peak = 0.0f32;
-        for &s in &samples {
+        for &s in &samples_buf {
             let a = s.abs();
             if a > peak {
                 peak = a;
@@ -186,7 +198,6 @@ fn run_fft_loop(app: AppHandle, buffer: Arc<AnalyserBuffer>) {
         if peak < 1e-4 {
             silence_skips = silence_skips.saturating_add(1);
             if !prev_emit_was_silent {
-                let zeros = vec![0.0f32; NUM_BINS];
                 let _ = app.emit("audio:fft", &zeros);
                 prev_emit_was_silent = true;
             }
@@ -195,7 +206,7 @@ fn run_fft_loop(app: AppHandle, buffer: Arc<AnalyserBuffer>) {
         silence_skips = 0;
 
         for i in 0..FFT_SIZE {
-            fft_buf[i] = Complex::new(samples[i] * window[i], 0.0);
+            fft_buf[i] = Complex::new(samples_buf[i] * window[i], 0.0);
         }
         fft.process(&mut fft_buf);
 
@@ -208,7 +219,7 @@ fn run_fft_loop(app: AppHandle, buffer: Arc<AnalyserBuffer>) {
         let log_range = (log_max - log_min).max(1e-3);
 
         // Bin-bucketing: distribute FFT magnitudes into log-spaced bins, take max.
-        let mut bins = vec![0.0f32; NUM_BINS];
+        bins.fill(0.0);
         let nbins = NUM_BINS as f32;
         for (i, c) in fft_buf.iter().take(mag_count).enumerate() {
             let freq = (i as f32) * nyquist / (mag_count as f32);

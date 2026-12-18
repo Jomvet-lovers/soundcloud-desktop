@@ -11,6 +11,7 @@
 //! the page sets and `cookies_for_url` reads. A sequence number guards against
 //! stale reads and a lane mutex keeps the channel single-writer.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -113,13 +114,23 @@ pub(super) fn cookies_safe(
 }
 
 pub(super) fn read_channel_named(window: &WebviewWindow, name: &str, seq: u64) -> Option<String> {
-    let url: Url = HOME.parse().ok()?;
+    // Parsing HOME and allocating a "{seq}:" prefix on every 150 ms poll was
+    // pure churn on the write path; parse once and split the cookie instead.
+    static HOME_URL: OnceLock<Url> = OnceLock::new();
+    let url = HOME_URL
+        .get_or_init(|| HOME.parse().expect("HOME is a valid URL"))
+        .clone();
     let cookies = cookies_safe(window, url)?;
     let value = cookies
         .iter()
         .find(|c| c.name() == name)
-        .map(|c| c.value().to_string())?;
-    value.strip_prefix(&format!("{seq}:")).map(str::to_owned)
+        .map(|c| c.value())?;
+    let (prefix, rest) = value.split_once(':')?;
+    if prefix.parse::<u64>().ok() == Some(seq) {
+        Some(rest.to_owned())
+    } else {
+        None
+    }
 }
 
 pub(super) fn read_channel(window: &WebviewWindow, seq: u64) -> Option<String> {
@@ -134,9 +145,19 @@ pub(super) async fn wait_ready(window: &WebviewWindow) -> Result<(), String> {
         r#"try{{if(document.readyState!=='loading'){{if(/(^|\.)soundcloud\.com$/.test(location.host)){{document.cookie='scw={seq}:ready;path=/';}}else{{location.href='{HOME}';}}}}}}catch(_e){{}}"#
     );
     let deadline = Instant::now() + READY_TIMEOUT;
+    // The writer page is almost always already loaded and ready: poll once
+    // after a short delay instead of paying the full 150 ms sleep on every
+    // like/follow/comment write.
+    let mut first = true;
     loop {
         eval(window, &js)?;
-        tokio::time::sleep(POLL).await;
+        tokio::time::sleep(if first {
+            Duration::from_millis(20)
+        } else {
+            POLL
+        })
+        .await;
+        first = false;
         if read_channel(window, seq).as_deref() == Some("ready") {
             return Ok(());
         }
@@ -148,7 +169,10 @@ pub(super) async fn wait_ready(window: &WebviewWindow) -> Result<(), String> {
 
 /// Writer window that is ready for `do_fetch`, with the oauth cookie aligned
 /// to the token sent in the `Authorization` header.
-pub(super) async fn prepared_window(app: &AppHandle, token: Option<&str>) -> Result<WebviewWindow, String> {
+pub(super) async fn prepared_window(
+    app: &AppHandle,
+    token: Option<&str>,
+) -> Result<WebviewWindow, String> {
     let window = writer_window(app).ok_or_else(|| "writer window unavailable".to_string())?;
     wait_ready(&window).await?;
     if let Some(t) = token.filter(|t| !t.is_empty()) {
@@ -329,7 +353,11 @@ pub async fn execute_full(
     let window = prepared_window(app, token).await?;
     let (status, payload) =
         do_fetch(&window, token, url, method, body, None, content_type, extra).await?;
-    Ok(WriteOutcome { status, payload, captcha: None })
+    Ok(WriteOutcome {
+        status,
+        payload,
+        captcha: None,
+    })
 }
 
 pub async fn execute_with(
@@ -344,7 +372,8 @@ pub async fn execute_with(
     let _lane = LANE.lock().await;
     let window = prepared_window(app, token).await?;
 
-    let (status, payload) = do_fetch(&window, token, url, method, body, extract, None, None).await?;
+    let (status, payload) =
+        do_fetch(&window, token, url, method, body, extract, None, None).await?;
     if !is_challenge(status, &payload) {
         return Ok(WriteOutcome {
             status,
@@ -372,7 +401,8 @@ pub async fn execute_with(
         let _ = window.hide();
         return Err(e);
     }
-    let (status, payload) = do_fetch(&window, token, url, method, body, extract, None, None).await?;
+    let (status, payload) =
+        do_fetch(&window, token, url, method, body, extract, None, None).await?;
     let _ = window.hide();
     let captcha = is_challenge(status, &payload).then_some(challenge);
     Ok(WriteOutcome {
@@ -384,7 +414,11 @@ pub async fn execute_with(
 
 /// Poll the writer page until its URL contains `needle` and the document is
 /// complete. Uses the shared `scw` cookie channel with a dedicated seq.
-pub(super) async fn wait_for_page(window: &WebviewWindow, needle: &str, timeout: Duration) -> Result<(), String> {
+pub(super) async fn wait_for_page(
+    window: &WebviewWindow,
+    needle: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let deadline = Instant::now() + timeout;
     loop {

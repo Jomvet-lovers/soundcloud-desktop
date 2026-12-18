@@ -1117,7 +1117,7 @@ export function useSearchDbAlbums(q: string) {
 }
 
 /** Single-page variant (numbered pagination) — used by the Search page. */
-function useSearchDbPage<T>(kind: string, q: string, page: number, extra: string) {
+function useSearchDbPage<T>(kind: string, q: string, page: number, extra: string, enabled = true) {
   const query = useQuery<PagedResponse<T>>({
     queryKey: ['search', 'db', kind, q, extra, page],
     queryFn: () => api<PagedResponse<T>>(searchDbUrl(kind, page, SEARCH_DB_PAGE_SIZE, q, extra)),
@@ -1125,7 +1125,7 @@ function useSearchDbPage<T>(kind: string, q: string, page: number, extra: string
     placeholderData: keepPreviousData,
     refetchOnMount: false,
     refetchOnReconnect: false,
-    enabled: !!q.trim(),
+    enabled: enabled && !!q.trim(),
   });
   return {
     items: query.data?.collection ?? [],
@@ -1139,25 +1139,31 @@ export function useSearchDbTracksPage(
   page: number,
   userUrn?: string,
   sort: SearchSort = 'relevance',
+  enabled = true,
 ) {
   const extra = searchDbExtra(userUrn, sort);
-  const query = useSearchDbPage<Track>('tracks', q, page, extra);
+  const query = useSearchDbPage<Track>('tracks', q, page, extra, enabled);
   return { tracks: query.items, ...query };
 }
 
-export function useSearchDbPlaylistsPage(q: string, page: number, userUrn?: string) {
+export function useSearchDbPlaylistsPage(
+  q: string,
+  page: number,
+  userUrn?: string,
+  enabled = true,
+) {
   const extra = searchDbExtra(userUrn);
-  const query = useSearchDbPage<Playlist>('playlists', q, page, extra);
+  const query = useSearchDbPage<Playlist>('playlists', q, page, extra, enabled);
   return { playlists: query.items, ...query };
 }
 
-export function useSearchDbUsersPage(q: string, page: number) {
-  const query = useSearchDbPage<SCUser>('users', q, page, searchDbExtra());
+export function useSearchDbUsersPage(q: string, page: number, enabled = true) {
+  const query = useSearchDbPage<SCUser>('users', q, page, searchDbExtra(), enabled);
   return { users: query.items, ...query };
 }
 
-export function useSearchDbAlbumsPage(q: string, page: number) {
-  const query = useSearchDbPage<CatalogAlbum>('albums', q, page, searchDbExtra());
+export function useSearchDbAlbumsPage(q: string, page: number, enabled = true) {
+  const query = useSearchDbPage<CatalogAlbum>('albums', q, page, searchDbExtra(), enabled);
   return { albums: query.items, ...query };
 }
 

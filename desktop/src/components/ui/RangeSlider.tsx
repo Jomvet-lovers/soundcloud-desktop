@@ -38,6 +38,15 @@ export const RangeSlider = React.memo(function RangeSlider({
   const span = max - min;
   const pct = span > 0 ? (Math.min(Math.max(value, min), max) - min) / span : 0;
   const wrapRef = React.useRef<HTMLDivElement>(null);
+  // Refs keep the non-passive wheel listener bound across value changes
+  // instead of tearing it down and re-adding it on every drag step.
+  const valueRef = React.useRef(value);
+  const onChangeRef = React.useRef(onChange);
+  const boundsRef = React.useRef({ min, max });
+  valueRef.current = value;
+  onChangeRef.current = onChange;
+  boundsRef.current.min = min;
+  boundsRef.current.max = max;
 
   React.useEffect(() => {
     const el = wrapRef.current;
@@ -45,12 +54,13 @@ export const RangeSlider = React.memo(function RangeSlider({
     const onWheel = (e: WheelEvent) => {
       if (e.deltaY === 0) return;
       e.preventDefault();
-      const next = value + (e.deltaY < 0 ? wheelStep : -wheelStep);
-      onChange(Math.round(Math.min(max, Math.max(min, next)) * 1000) / 1000);
+      const { min: lo, max: hi } = boundsRef.current;
+      const next = valueRef.current + (e.deltaY < 0 ? wheelStep : -wheelStep);
+      onChangeRef.current(Math.round(Math.min(hi, Math.max(lo, next)) * 1000) / 1000);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [wheelStep, disabled, value, min, max, onChange]);
+  }, [wheelStep, disabled]);
 
   return (
     <div

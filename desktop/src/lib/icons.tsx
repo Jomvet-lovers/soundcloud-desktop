@@ -82,7 +82,7 @@ import {
   X as _X,
 } from 'lucide-react';
 import { memo } from 'react';
-import { siInstagram, siX, siYoutube } from 'simple-icons';
+import { BRAND_ICON_PATHS } from './brand-icons';
 
 // ── Simple Icons (brand icons, replaces deprecated lucide brands) ──
 const SimpleIcon = memo(
@@ -133,7 +133,7 @@ export const Hash = memo(_Hash);
 export const Headphones = memo(_Headphones);
 export const Heart = memo(_Heart);
 export const Instagram = memo(({ size, className }: { size?: number; className?: string }) => (
-  <SimpleIcon icon={siInstagram} size={size} className={className} />
+  <SimpleIcon icon={{ path: BRAND_ICON_PATHS.instagram }} size={size} className={className} />
 ));
 export const Library = memo(_Library);
 export const LinkIcon = memo(_Link);
@@ -169,7 +169,7 @@ export const Square = memo(_Square);
 export const ThumbsDown = memo(_ThumbsDown);
 export const Trash2 = memo(_Trash2);
 export const Twitter = memo(({ size, className }: { size?: number; className?: string }) => (
-  <SimpleIcon icon={siX} size={size} className={className} />
+  <SimpleIcon icon={{ path: BRAND_ICON_PATHS.x }} size={size} className={className} />
 ));
 export const User = memo(_User);
 export const Users = memo(_Users);
@@ -183,7 +183,7 @@ export const AudioLines = memo(_AudioLines);
 export const Power = memo(_Power);
 export const RotateCcw = memo(_RotateCcw);
 export const Youtube = memo(({ size, className }: { size?: number; className?: string }) => (
-  <SimpleIcon icon={siYoutube} size={size} className={className} />
+  <SimpleIcon icon={{ path: BRAND_ICON_PATHS.youtube }} size={size} className={className} />
 ));
 
 // ── Pre-rendered JSX constants (hot-path, fixed props) ──────

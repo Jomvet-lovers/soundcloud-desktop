@@ -14,8 +14,7 @@ use super::DirectState;
 
 pub const SC_API: &str = "https://api-v2.soundcloud.com";
 pub const SC_HOME: &str = "https://soundcloud.com";
-const UA: &str =
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
 /// `soundcloud:tracks:123` -> `123`; a bare id passes through.
 pub fn id_of(urn: &str) -> String {
@@ -24,16 +23,16 @@ pub fn id_of(urn: &str) -> String {
 
 impl DirectState {
     pub async fn client_id(&self) -> Result<String, String> {
-        {
-            let guard = self.client_id.lock().await;
-            if let Some(cid) = guard.as_ref() {
-                if !cid.is_empty() {
-                    return Ok(cid.clone());
-                }
+        // Hold the lock across the fetch so a cold burst of parallel requests
+        // does one homepage fetch instead of one per request.
+        let mut guard = self.client_id.lock().await;
+        if let Some(cid) = guard.as_ref() {
+            if !cid.is_empty() {
+                return Ok(cid.clone());
             }
         }
         let fresh = fetch_client_id(&self.http).await?;
-        *self.client_id.lock().await = Some(fresh.clone());
+        *guard = Some(fresh.clone());
         Ok(fresh)
     }
 
@@ -55,7 +54,8 @@ impl DirectState {
         if status == 401 || status == 403 {
             if let Ok(fresh) = fetch_client_id(&self.http).await {
                 *self.client_id.lock().await = Some(fresh.clone());
-                if let Ok(resp) = send_get(&self.http, &with_client_id(path_query, &fresh), token).await
+                if let Ok(resp) =
+                    send_get(&self.http, &with_client_id(path_query, &fresh), token).await
                 {
                     let st = resp.status().as_u16();
                     let body = resp.text().await.unwrap_or_default();
@@ -141,7 +141,8 @@ pub async fn fetch_client_id(http: &wreq::Client) -> Result<String, String> {
 
     static PATTERN: &str =
         r#""hydratable"\s*:\s*"apiClient"\s*,\s*"data"\s*:\s*\{\s*"id"\s*:\s*"([^"]+)""#;
-    let re = regex::Regex::new(PATTERN).map_err(|e| e.to_string())?;
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(PATTERN).expect("valid client_id regex"));
     re.captures(&html)
         .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
         .ok_or_else(|| "client_id not found in SoundCloud homepage".to_string())
@@ -182,7 +183,8 @@ async fn fetch_app_version(http: &wreq::Client) -> Result<String, String> {
         .await
         .map_err(|e| format!("read sc home: {e}"))?;
     static PATTERN: &str = r#""appVersion"\s*:\s*"([^"]+)""#;
-    let re = regex::Regex::new(PATTERN).map_err(|e| e.to_string())?;
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(PATTERN).expect("valid appVersion regex"));
     re.captures(&html)
         .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
         .ok_or_else(|| "appVersion not found in SoundCloud homepage".to_string())

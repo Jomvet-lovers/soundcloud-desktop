@@ -1,11 +1,11 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use warp::reply::Response;
 
+use super::super::DirectState;
+use super::super::sc::{SC_API, fetch_me, id_of};
 use super::Ctx;
 use super::common::*;
 use super::normalize::*;
-use super::super::DirectState;
-use super::super::sc::{SC_API, id_of, fetch_me};
 
 pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
     let s = &ctx.state;
@@ -171,7 +171,11 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
                     "local": false,
                 }),
             };
-            s.store_for(ctx.owner).await.lock().await.upsert_playlist(detail.clone());
+            s.store_for(ctx.owner)
+                .await
+                .lock()
+                .await
+                .upsert_playlist(detail.clone());
             ok(detail)
         }
         ("GET", ["playlists", urn]) => {
@@ -204,11 +208,15 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
                     Err(e) => Ok(err(502, &e)),
                 };
             }
-            if let Some(local) = repaired_local_playlist(s, ctx.owner, token.as_deref(), urn).await {
+            if let Some(local) = repaired_local_playlist(s, ctx.owner, token.as_deref(), urn).await
+            {
                 return Ok(ok(local));
             }
             let id = id_of(urn);
-            match s.sc_get(&format!("/playlists/{id}"), token.as_deref()).await {
+            match s
+                .sc_get(&format!("/playlists/{id}"), token.as_deref())
+                .await
+            {
                 Ok((status, mut v)) if (200..300).contains(&status) => {
                     if let Some(slot) = v.get_mut("tracks").and_then(Value::as_array_mut) {
                         let mut list = std::mem::take(slot);
@@ -273,7 +281,10 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
             // already carries the full track objects, so paginate those.
             // A non-2xx answer must not become an empty "success" page (the
             // frontend caches it cold).
-            match s.sc_get(&format!("/playlists/{id}"), token.as_deref()).await {
+            match s
+                .sc_get(&format!("/playlists/{id}"), token.as_deref())
+                .await
+            {
                 Ok((status, v)) if (200..300).contains(&status) => {
                     let mut all = v
                         .get("tracks")
@@ -307,10 +318,8 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
                     update.insert(key.to_string(), v.clone());
                 }
             }
-            let track_ids: Option<Vec<u64>> = input
-                .get("tracks")
-                .and_then(Value::as_array)
-                .map(|refs| {
+            let track_ids: Option<Vec<u64>> =
+                input.get("tracks").and_then(Value::as_array).map(|refs| {
                     refs.iter()
                         .filter_map(|r| {
                             r.get("id").and_then(Value::as_u64).or_else(|| {
@@ -399,15 +408,12 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
         ("POST", ["playlists", urn, "tracks"]) => {
             let b = body_json(&body);
             let add = b.get("add").and_then(Value::as_str).map(str::to_string);
-            let order: Option<Vec<String>> = b
-                .get("order")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                });
+            let order: Option<Vec<String>> = b.get("order").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
 
             // Resolve the added track before locking the store.
             let fetched = match add.as_deref() {
@@ -440,7 +446,10 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
             let mut base_fresh = false;
             if playlist.is_none() && is_sc {
                 let id = id_of(urn);
-                match s.sc_get(&format!("/playlists/{id}"), token.as_deref()).await {
+                match s
+                    .sc_get(&format!("/playlists/{id}"), token.as_deref())
+                    .await
+                {
                     Ok((status, v)) if (200..300).contains(&status) => {
                         let detail = normalize_urn(v);
                         let expected = detail.get("track_count").and_then(Value::as_u64);
@@ -476,7 +485,10 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
             // be complete, and adopt it when it is longer than the local copy.
             if is_sc && playlist.is_some() && !base_fresh {
                 let id = id_of(urn);
-                match s.sc_get(&format!("/playlists/{id}"), token.as_deref()).await {
+                match s
+                    .sc_get(&format!("/playlists/{id}"), token.as_deref())
+                    .await
+                {
                     Ok((status, v)) if (200..300).contains(&status) => {
                         let detail = normalize_urn(v);
                         let expected = detail.get("track_count").and_then(Value::as_u64);
@@ -530,7 +542,10 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
                 }
                 let mut ordered: Vec<Value> = Vec::new();
                 for u in &order {
-                    if let Some(t) = tracks.iter().find(|t| urn_of(t).as_deref() == Some(u.as_str())) {
+                    if let Some(t) = tracks
+                        .iter()
+                        .find(|t| urn_of(t).as_deref() == Some(u.as_str()))
+                    {
                         ordered.push(t.clone());
                     }
                 }
@@ -566,14 +581,18 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
                 }
             }
 
-            let mut playlist = playlist.unwrap_or_else(|| {
-                json!({ "urn": urn, "tracks": [], "track_count": 0, "local": !is_sc })
-            });
+            let mut playlist = playlist.unwrap_or_else(
+                || json!({ "urn": urn, "tracks": [], "track_count": 0, "local": !is_sc }),
+            );
             if let Some(obj) = playlist.as_object_mut() {
                 obj.insert("track_count".into(), json!(tracks.len()));
                 obj.insert("tracks".into(), json!(tracks));
             }
-            s.store_for(ctx.owner).await.lock().await.upsert_playlist(playlist.clone());
+            s.store_for(ctx.owner)
+                .await
+                .lock()
+                .await
+                .upsert_playlist(playlist.clone());
             ok(playlist)
         }
         ("DELETE", ["playlists", urn]) => {
@@ -591,7 +610,11 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
                     return Ok(err(502, &message));
                 }
             }
-            s.store_for(ctx.owner).await.lock().await.delete_playlist(urn);
+            s.store_for(ctx.owner)
+                .await
+                .lock()
+                .await
+                .delete_playlist(urn);
             ok(json!({ "ok": true }))
         }
         ("PUT", ["playlists", urn, "sharing"]) => {
@@ -652,7 +675,6 @@ pub async fn route(ctx: &Ctx) -> Result<Response, warp::Rejection> {
         }
 
         // ── users ───────────────────────────────────────────────────
-
         _ => err(404, "not found"),
     };
     Ok(resp)
@@ -680,14 +702,18 @@ async fn repaired_local_playlist(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let before = tracks.clone();
-    hydrate_track_stubs(s, token, &mut tracks).await;
-    if tracks != before && tracks.len() == before.len() {
-        if let Some(obj) = repaired.as_object_mut() {
-            obj.insert("track_count".into(), json!(tracks.len()));
-            obj.insert("tracks".into(), json!(tracks));
+    // Most playlist reads carry fully populated tracks: skip both the clone
+    // used for the diff and the hydration call unless a stub is present.
+    if tracks.iter().any(|t| t.get("title").is_none()) {
+        let before = tracks.clone();
+        hydrate_track_stubs(s, token, &mut tracks).await;
+        if tracks != before && tracks.len() == before.len() {
+            if let Some(obj) = repaired.as_object_mut() {
+                obj.insert("track_count".into(), json!(tracks.len()));
+                obj.insert("tracks".into(), json!(tracks));
+            }
+            changed = true;
         }
-        changed = true;
     }
 
     // The old reorder fallback could create a bare entry without a title or
@@ -875,10 +901,7 @@ mod tests {
         // Duplicates are not a permutation.
         assert!(!order_matches_base(&base, &[urn(1), urn(1), urn(3)]));
         // A base row without a urn cannot be matched, so the write is refused.
-        assert!(!order_matches_base(
-            &[full(1), stub(2)],
-            &[urn(1), urn(2)]
-        ));
+        assert!(!order_matches_base(&[full(1), stub(2)], &[urn(1), urn(2)]));
         assert!(order_matches_base(&[], &[]));
     }
 

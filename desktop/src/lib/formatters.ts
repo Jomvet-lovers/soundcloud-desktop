@@ -1,8 +1,24 @@
 import { proxiedAssetUrl } from './asset-url';
 
+/** Bounded memo for artwork URL resolution: art() runs in nearly every row,
+ *  card, queue item and bar on every render, and each miss parses a URL and
+ *  base64-encodes a JSON payload for the image proxy. */
+const ART_CACHE_LIMIT = 512;
+const artCache = new Map<string, string | null>();
+
 /** SoundCloud artwork URL: replace -large with desired size */
 export function art(url: string | null | undefined, size = 't500x500'): string | null {
-  return proxiedAssetUrl(url?.replace('-large', `-${size}`) ?? null);
+  if (!url) return proxiedAssetUrl(null);
+  const key = size === 't500x500' ? url : `${size}\u0000${url}`;
+  if (artCache.has(key)) return artCache.get(key) ?? null;
+  const resolved = proxiedAssetUrl(url.replace('-large', `-${size}`));
+  if (artCache.size >= ART_CACHE_LIMIT) {
+    // Drop the oldest entry (Map preserves insertion order).
+    const oldest = artCache.keys().next().value;
+    if (oldest !== undefined) artCache.delete(oldest);
+  }
+  artCache.set(key, resolved);
+  return resolved;
 }
 
 /** Format count: 1234 → "1.2K", 1234567 → "1.2M" */

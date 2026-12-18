@@ -7,12 +7,12 @@
 //! the browser. We convert to the output rate before the mixer sees the source;
 //! the mixer's own converter then takes its identity path.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use rodio::source::SeekError;
 use rodio::Source;
+use rodio::source::SeekError;
 
 use crate::audio::types::{ChannelCount, SampleRate};
 
@@ -30,10 +30,12 @@ pub struct ResampleSource<S: Source<Item = f32>> {
     up: u64,
     /// Downsampling factor of the reduced ratio.
     down: u64,
-    /// `up` phases × `2 * HALF_TAPS` taps, DC-normalized per phase.
-    coeffs: Vec<f32>,
-    /// Input frames (interleaved) starting at `next_index - frames`.
-    history: VecDeque<f32>,
+    /// `up` phases × `2 * HALF_TAPS` taps, DC-normalized per phase (shared cache).
+    coeffs: Arc<Vec<f32>>,
+    /// One deque per channel holding input frames from `next_index - frames`
+    /// onward. Per-channel layout lets the tap loop run over contiguous slices
+    /// instead of strided VecDeque indexing with per-tap bounds math.
+    history: Vec<VecDeque<f32>>,
     /// Absolute index of the next input frame to pull.
     next_index: i64,
     /// Absolute index of the last input frame pulled, or -1 before the first.
@@ -41,24 +43,59 @@ pub struct ResampleSource<S: Source<Item = f32>> {
     /// Absolute index of the next output frame.
     out_index: u64,
     eof: bool,
-    /// Interleaved samples of the output frame currently being yielded.
+    /// Samples of the output frame currently being yielded.
     frame_buf: Vec<f32>,
     frame_pos: usize,
+}
+
+/// Sum `coeff[i] * history[i]` over the contiguous head/tail slices of a deque.
+/// No bounds checks, no division, no ring-index arithmetic per tap.
+#[inline]
+fn dot_history(coeff: &[f32], hist: &VecDeque<f32>) -> f32 {
+    let (a, b) = hist.as_slices();
+    let split = coeff.len().min(a.len());
+    let (ca, cb) = coeff.split_at(split);
+    let mut sum = 0.0f32;
+    for (s, c) in a.iter().zip(ca) {
+        sum += *s * *c;
+    }
+    for (s, c) in b.iter().zip(cb) {
+        sum += *s * *c;
+    }
+    sum
+}
+
+/// Coefficients for a reduced `up/down` ratio, built once per ratio per process
+/// and shared across every player rebuild / seek.
+fn cached_resample_coeffs(up: u64, down: u64) -> Arc<Vec<f32>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), Arc<Vec<f32>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&(up, down)) {
+        return existing.clone();
+    }
+    let built = Arc::new(build_coeffs(up, down));
+    guard.insert((up, down), built.clone());
+    built
 }
 
 impl<S: Source<Item = f32>> ResampleSource<S> {
     pub fn new(input: S, target_rate: u32) -> Self {
         let in_rate = input.sample_rate().get();
-        let out_rate = if target_rate == 0 { in_rate } else { target_rate };
+        let out_rate = if target_rate == 0 {
+            in_rate
+        } else {
+            target_rate
+        };
         let channels = input.channels().get() as usize;
         let passthrough = in_rate == out_rate || channels == 0;
         let (up, down, coeffs) = if passthrough {
-            (1, 1, Vec::new())
+            (1, 1, Arc::new(Vec::new()))
         } else {
             let g = gcd(in_rate as u64, out_rate as u64);
             let up = out_rate as u64 / g;
             let down = in_rate as u64 / g;
-            (up, down, build_coeffs(up, down))
+            (up, down, cached_resample_coeffs(up, down))
         };
 
         Self {
@@ -69,7 +106,9 @@ impl<S: Source<Item = f32>> ResampleSource<S> {
             up,
             down,
             coeffs,
-            history: VecDeque::new(),
+            history: (0..channels)
+                .map(|_| VecDeque::with_capacity(2 * HALF_TAPS as usize + 8))
+                .collect(),
             next_index: 0,
             last_index: -1,
             out_index: 0,
@@ -80,20 +119,24 @@ impl<S: Source<Item = f32>> ResampleSource<S> {
     }
 
     fn frames_in_history(&self) -> i64 {
-        self.history.len() as i64 / self.channels.max(1) as i64
+        self.history.first().map_or(0, VecDeque::len) as i64
     }
 
     /// Pull input frames until `want_index` is available (or the input ends).
     fn pull_until(&mut self, want_index: i64) {
         while !self.eof && self.next_index <= want_index {
-            for _ in 0..self.channels {
+            let mut channel = 0usize;
+            while channel < self.channels {
                 match self.input.next() {
-                    Some(sample) => self.history.push_back(sample),
+                    Some(sample) => {
+                        self.history[channel].push_back(sample);
+                        channel += 1;
+                    }
                     None => {
                         self.eof = true;
                         // Drop the partially read frame, if any.
-                        while self.history.len() % self.channels != 0 {
-                            self.history.pop_back();
+                        for prev in 0..channel {
+                            self.history[prev].pop_back();
                         }
                         return;
                     }
@@ -104,25 +147,21 @@ impl<S: Source<Item = f32>> ResampleSource<S> {
         }
     }
 
-    /// One input sample at the absolute frame index `idx`; missing (pre-roll or
-    /// dropped) frames read as silence.
-    fn sample_at(&self, idx: i64, channel: usize) -> f32 {
-        let frames = self.frames_in_history();
-        let offset = idx - (self.next_index - frames);
-        if offset < 0 || offset >= frames {
-            return 0.0;
-        }
-        self.history[offset as usize * self.channels + channel]
-    }
-
     fn drop_before(&mut self, min_index: i64) {
-        let frames = self.frames_in_history();
-        let mut oldest = self.next_index - frames;
-        while oldest < min_index && self.frames_in_history() > 0 {
-            for _ in 0..self.channels {
-                self.history.pop_front();
-            }
-            oldest += 1;
+        let Some(first_hist) = self.history.first() else {
+            return;
+        };
+        let frames = first_hist.len() as i64;
+        let oldest = self.next_index - frames;
+        if oldest >= min_index {
+            return;
+        }
+        let drop = ((min_index - oldest) as usize).min(first_hist.len());
+        if drop == 0 {
+            return;
+        }
+        for hist in &mut self.history {
+            hist.drain(..drop);
         }
     }
 
@@ -142,15 +181,18 @@ impl<S: Source<Item = f32>> ResampleSource<S> {
         self.drop_before(first);
 
         let taps = (2 * HALF_TAPS) as usize;
+        let frames = self.frames_in_history();
+        let oldest = self.next_index - frames;
+        // Taps before the first real frame are pre-roll silence; skip them.
+        let k0 = (oldest - first).max(0) as usize;
         let coeff = &self.coeffs[phase * taps..phase * taps + taps];
-        for channel in 0..self.channels {
-            let mut sum = 0.0f32;
-            let mut idx = first;
-            for &c in coeff {
-                sum += self.sample_at(idx, channel) * c;
-                idx += 1;
+        if k0 >= taps {
+            self.frame_buf.fill(0.0);
+        } else {
+            for channel in 0..self.channels {
+                let m = (taps - k0).min(self.history[channel].len());
+                self.frame_buf[channel] = dot_history(&coeff[k0..k0 + m], &self.history[channel]);
             }
-            self.frame_buf[channel] = sum;
         }
         self.out_index += 1;
         self.frame_pos = 0;
@@ -270,9 +312,11 @@ pub struct SpeedSource<S: Source<Item = f32>> {
     factor_fp: Arc<AtomicU32>,
     channels: usize,
     /// `SPEED_PHASES` × `2 * SPEED_HALF_TAPS` taps for the current cutoff.
-    coeffs: Vec<f32>,
+    /// Built lazily on the first non-1x frame and shared per cutoff via cache.
+    coeffs: Arc<Vec<f32>>,
     coeff_cutoff: f64,
-    history: VecDeque<f32>,
+    /// Per-channel frame history; see `ResampleSource::history`.
+    history: Vec<VecDeque<f32>>,
     next_index: i64,
     last_index: i64,
     eof: bool,
@@ -282,17 +326,34 @@ pub struct SpeedSource<S: Source<Item = f32>> {
     frame_pos: usize,
 }
 
+fn cached_speed_coeffs(cutoff: f64) -> Arc<Vec<f32>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<Vec<f32>>>>> = OnceLock::new();
+    let key = (cutoff * 64.0).round() as u32;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return existing.clone();
+    }
+    let built = Arc::new(build_speed_coeffs(cutoff));
+    guard.insert(key, built.clone());
+    built
+}
+
 impl<S: Source<Item = f32>> SpeedSource<S> {
     pub fn new(input: S, factor_fp: Arc<AtomicU32>) -> Self {
         let channels = input.channels().get() as usize;
-        let cutoff = ROLLOFF;
         Self {
             input,
             factor_fp,
             channels,
-            coeffs: build_speed_coeffs(cutoff),
-            coeff_cutoff: cutoff,
-            history: VecDeque::new(),
+            // Empty until the first non-1x frame: 1x playback never uses the
+            // speed bank, and building 512 phases × 24 taps at load time was
+            // pure startup cost for the default speed.
+            coeffs: Arc::new(Vec::new()),
+            coeff_cutoff: 0.0,
+            history: (0..channels)
+                .map(|_| VecDeque::with_capacity(2 * SPEED_HALF_TAPS as usize + 8))
+                .collect(),
             next_index: 0,
             last_index: -1,
             eof: false,
@@ -307,18 +368,22 @@ impl<S: Source<Item = f32>> SpeedSource<S> {
     }
 
     fn frames_in_history(&self) -> i64 {
-        self.history.len() as i64 / self.channels.max(1) as i64
+        self.history.first().map_or(0, VecDeque::len) as i64
     }
 
     fn pull_until(&mut self, want_index: i64) {
         while !self.eof && self.next_index <= want_index {
-            for _ in 0..self.channels {
+            let mut channel = 0usize;
+            while channel < self.channels {
                 match self.input.next() {
-                    Some(sample) => self.history.push_back(sample),
+                    Some(sample) => {
+                        self.history[channel].push_back(sample);
+                        channel += 1;
+                    }
                     None => {
                         self.eof = true;
-                        while self.history.len() % self.channels != 0 {
-                            self.history.pop_back();
+                        for prev in 0..channel {
+                            self.history[prev].pop_back();
                         }
                         return;
                     }
@@ -330,21 +395,30 @@ impl<S: Source<Item = f32>> SpeedSource<S> {
     }
 
     fn sample_at(&self, idx: i64, channel: usize) -> f32 {
-        let frames = self.frames_in_history();
+        let hist = &self.history[channel];
+        let frames = hist.len() as i64;
         let offset = idx - (self.next_index - frames);
         if offset < 0 || offset >= frames {
             return 0.0;
         }
-        self.history[offset as usize * self.channels + channel]
+        hist[offset as usize]
     }
 
     fn drop_before(&mut self, min_index: i64) {
-        let mut oldest = self.next_index - self.frames_in_history();
-        while oldest < min_index && self.frames_in_history() > 0 {
-            for _ in 0..self.channels {
-                self.history.pop_front();
-            }
-            oldest += 1;
+        let Some(first_hist) = self.history.first() else {
+            return;
+        };
+        let frames = first_hist.len() as i64;
+        let oldest = self.next_index - frames;
+        if oldest >= min_index {
+            return;
+        }
+        let drop = ((min_index - oldest) as usize).min(first_hist.len());
+        if drop == 0 {
+            return;
+        }
+        for hist in &mut self.history {
+            hist.drain(..drop);
         }
     }
 
@@ -354,7 +428,7 @@ impl<S: Source<Item = f32>> SpeedSource<S> {
         let cutoff = (ROLLOFF * (1.0 / factor as f64).min(1.0)).clamp(0.3, ROLLOFF);
         let cutoff = (cutoff * 64.0).round() / 64.0;
         if (cutoff - self.coeff_cutoff).abs() > 1e-9 {
-            self.coeffs = build_speed_coeffs(cutoff);
+            self.coeffs = cached_speed_coeffs(cutoff);
             self.coeff_cutoff = cutoff;
         }
     }
@@ -385,15 +459,19 @@ impl<S: Source<Item = f32>> SpeedSource<S> {
                 self.frame_buf[channel] = self.sample_at(base as i64, channel);
             }
         } else {
+            let frames = self.frames_in_history();
+            let oldest = self.next_index - frames;
+            // Pre-roll frames before the first real input are silence.
+            let k0 = (oldest - first).max(0) as usize;
             let coeff = &self.coeffs[phase * taps..phase * taps + taps];
-            for channel in 0..self.channels {
-                let mut sum = 0.0f32;
-                let mut idx = first;
-                for &k in coeff {
-                    sum += self.sample_at(idx, channel) * k;
-                    idx += 1;
+            if k0 >= taps {
+                self.frame_buf.fill(0.0);
+            } else {
+                for channel in 0..self.channels {
+                    let m = (taps - k0).min(self.history[channel].len());
+                    self.frame_buf[channel] =
+                        dot_history(&coeff[k0..k0 + m], &self.history[channel]);
                 }
-                self.frame_buf[channel] = sum;
             }
         }
 
@@ -552,10 +630,8 @@ mod tests {
         use rodio::Player;
         use std::num::NonZero;
 
-        let (mixer, mut out) = rodio::mixer::mixer(
-            NonZero::new(2).unwrap(),
-            NonZero::new(48000).unwrap(),
-        );
+        let (mixer, mut out) =
+            rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48000).unwrap());
         let player = Player::connect_new(&mixer);
         player.append(source);
 
@@ -626,8 +702,7 @@ mod tests {
     #[test]
     fn speed_source_plays_faster() {
         let fp = Arc::new(AtomicU32::new(SPEED_FP_SCALE * 2));
-        let output: Vec<f32> =
-            SpeedSource::new(mono_tone(440.0, 44100, 2.0), fp).collect();
+        let output: Vec<f32> = SpeedSource::new(mono_tone(440.0, 44100, 2.0), fp).collect();
         // 2 s at 2x → ~1 s of frames at the source rate.
         assert!(
             output.len().abs_diff(44100) < 1000,
@@ -653,4 +728,3 @@ mod tests {
         assert!(frames.abs_diff(66150) < 2000, "frames {frames}");
     }
 }
-

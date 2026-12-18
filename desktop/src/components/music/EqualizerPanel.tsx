@@ -59,19 +59,26 @@ const BandSlider = React.memo(function BandSlider({
 
   // Wheel: one notch per event on the same 0.5 dB grid as dragging, mapped so
   // scrolling up raises the band. Non-passive so the modal does not scroll.
+  // Refs avoid rebinding the listener on every 0.5 dB drag step.
+  const gainRef = useRef(gain);
+  const onChangeRef = useRef(onChange);
+  const indexRef = useRef(index);
+  gainRef.current = gain;
+  onChangeRef.current = onChange;
+  indexRef.current = index;
   useEffect(() => {
     const el = trackRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (e.deltaY === 0) return;
       e.preventDefault();
-      const next = gain + (e.deltaY < 0 ? 0.5 : -0.5);
+      const next = gainRef.current + (e.deltaY < 0 ? 0.5 : -0.5);
       const clamped = Math.max(EQ_MIN_GAIN, Math.min(EQ_MAX_GAIN, next));
-      onChange(index, Math.round(clamped * 2) / 2);
+      onChangeRef.current(indexRef.current, Math.round(clamped * 2) / 2);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [gain, index, onChange]);
+  }, []);
 
   // Normalized 0-1 position
   const pct = (gain - EQ_MIN_GAIN) / (EQ_MAX_GAIN - EQ_MIN_GAIN);

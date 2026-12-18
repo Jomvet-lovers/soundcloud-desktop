@@ -1,4 +1,4 @@
-﻿//! One-time grants for serving local upload files to the hidden writer WebView.
+//! One-time grants for serving local upload files to the hidden writer WebView.
 //!
 //! The writer page runs on soundcloud.com and cannot use Tauri IPC or read
 //! arbitrary user files. Instead, the main window asks Rust for a token and
@@ -110,6 +110,18 @@ pub fn issue_with_ttl(
     ttl: Duration,
 ) -> String {
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    issue_with_size(path, filename, content_type, size, ttl)
+}
+
+/// Like [`issue_with_ttl`] with a pre-fetched file size, so callers that
+/// already ran an async metadata check don't repeat blocking filesystem IO.
+pub fn issue_with_size(
+    path: PathBuf,
+    filename: String,
+    content_type: String,
+    size: u64,
+    ttl: Duration,
+) -> String {
     let token = uuid::Uuid::new_v4().to_string();
     let entry = GrantEntry {
         grant: Grant {
@@ -157,6 +169,28 @@ pub async fn read_grant(token: &str) -> Result<(Vec<u8>, Grant), GrantError> {
         return Err(GrantError::TooLarge);
     }
     Ok((data, grant))
+}
+
+/// Consume a token and open the granted file for streaming, so a large upload
+/// is never buffered whole in memory. The returned length is the authoritative
+/// file size for `Content-Length`.
+pub async fn open_grant_stream(token: &str) -> Result<(fs::File, u64, Grant), GrantError> {
+    let grant = take(token).ok_or(GrantError::Unknown)?;
+    if grant.size > MAX_BYTES {
+        return Err(GrantError::TooLarge);
+    }
+    let file = fs::File::open(&grant.path)
+        .await
+        .map_err(|_| GrantError::Unreadable)?;
+    let len = file
+        .metadata()
+        .await
+        .map_err(|_| GrantError::Unreadable)?
+        .len();
+    if len > MAX_BYTES {
+        return Err(GrantError::TooLarge);
+    }
+    Ok((file, len, grant))
 }
 
 /// MIME type from the file extension. Unknown extensions fall back to

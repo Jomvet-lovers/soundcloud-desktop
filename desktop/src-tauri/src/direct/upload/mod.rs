@@ -22,7 +22,7 @@ use crate::network::server::ServerState;
 use crate::network::upload_grants;
 use crate::rt::AppHandle;
 
-use super::{sc, webview, DirectState};
+use super::{DirectState, sc, webview};
 pub(crate) use inspect::file_name;
 use inspect::{ARTWORK_EXTENSIONS, AudioInspection, extension_of};
 use meta::{parse_uploaded_track, track_meta_json};
@@ -112,7 +112,13 @@ pub async fn upload_issue_token(
     }
     let filename = file_name(&path);
     let content_type = upload_grants::content_type_for(&path).to_string();
-    let token = upload_grants::issue(path, filename.clone(), content_type.clone());
+    let token = upload_grants::issue_with_size(
+        path,
+        filename.clone(),
+        content_type.clone(),
+        meta.len(),
+        upload_grants::TTL,
+    );
     let port = app.state::<Arc<ServerState>>().proxy_port;
     let url = grant_url(port, &token);
     Ok(UploadToken {
@@ -229,9 +235,11 @@ mod tests {
         let generated = resolve_upload_id(None).unwrap();
         assert!(!generated.is_empty());
         assert!(generated.len() <= UPLOAD_ID_MAX);
-        assert!(generated
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        assert!(
+            generated
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        );
         // Each call picks a fresh id; sharing one would collide in `__upXhrs`.
         assert_ne!(resolve_upload_id(None).unwrap(), generated);
     }

@@ -1,11 +1,17 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::sync::{Mutex, OnceLock};
 
-use chrono::Local;
 use crate::rt::AppHandle;
+use chrono::Local;
 use tauri::Manager;
 
 const LOG_FILE_NAME: &str = "desktop.log";
+
+/// Open log handle cached for the process: every diagnostics line used to
+/// resolve the log dir, create it, and open+close the file on the caller's
+/// thread (including the UI thread for `diagnostics_log`).
+static LOG_FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
 
 fn log_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     let dir = app
@@ -17,14 +23,23 @@ fn log_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 }
 
 fn append_log_line(app: &AppHandle, line: &str) -> Result<(), String> {
-    let path = log_file_path(app)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("failed to open log file: {e}"))?;
-
-    writeln!(file, "{line}").map_err(|e| format!("failed to write log file: {e}"))?;
+    let slot = LOG_FILE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let path = log_file_path(app)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("failed to open log file: {e}"))?;
+        *guard = Some(file);
+    }
+    let file = guard.as_mut().expect("log file opened above");
+    if let Err(e) = writeln!(file, "{line}") {
+        // Drop the broken handle so the next line reopens it.
+        *guard = None;
+        return Err(format!("failed to write log file: {e}"));
+    }
     Ok(())
 }
 

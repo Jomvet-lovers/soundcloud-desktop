@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
@@ -24,7 +25,9 @@ pub static STATE: OnceLock<ImageCache> = OnceLock::new();
 pub struct ImageResult {
     pub status: u16,
     pub content_type: String,
-    pub data: Vec<u8>,
+    /// Ref-counted body so the background cache writer can share it with the
+    /// response without cloning the whole image.
+    pub data: Bytes,
 }
 
 fn cache_key(url: &str) -> String {
@@ -82,12 +85,12 @@ fn decode_payload(encoded: &str) -> Result<Vec<String>, ImageResult> {
     let bytes = BASE64.decode(decoded.as_bytes()).map_err(|_| ImageResult {
         status: 400,
         content_type: "text/plain".into(),
-        data: b"invalid base64".to_vec(),
+        data: Bytes::from_static(b"invalid base64"),
     })?;
     serde_json::from_slice(&bytes).map_err(|_| ImageResult {
         status: 400,
         content_type: "text/plain".into(),
-        data: b"invalid payload".to_vec(),
+        data: Bytes::from_static(b"invalid payload"),
     })
 }
 
@@ -98,8 +101,8 @@ pub async fn handle(encoded: &str) -> ImageResult {
             return ImageResult {
                 status: 503,
                 content_type: "text/plain".into(),
-                data: b"not ready".to_vec(),
-            }
+                data: Bytes::from_static(b"not ready"),
+            };
         }
     };
 
@@ -114,8 +117,8 @@ pub async fn handle(encoded: &str) -> ImageResult {
             return ImageResult {
                 status: 400,
                 content_type: "text/plain".into(),
-                data: b"missing target".to_vec(),
-            }
+                data: Bytes::from_static(b"missing target"),
+            };
         }
     };
     let upstreams = &payload[1..];
@@ -123,7 +126,7 @@ pub async fn handle(encoded: &str) -> ImageResult {
         return ImageResult {
             status: 400,
             content_type: "text/plain".into(),
-            data: b"missing upstream".to_vec(),
+            data: Bytes::from_static(b"missing upstream"),
         };
     }
 
@@ -137,7 +140,7 @@ pub async fn handle(encoded: &str) -> ImageResult {
         return ImageResult {
             status: 403,
             content_type: "text/plain".into(),
-            data: b"whitelisted domain".to_vec(),
+            data: Bytes::from_static(b"whitelisted domain"),
         };
     }
 
@@ -152,7 +155,7 @@ pub async fn handle(encoded: &str) -> ImageResult {
             return ImageResult {
                 status: 200,
                 content_type: ct,
-                data,
+                data: Bytes::from(data),
             };
         }
         let _ = fs::remove_file(&path).await;
@@ -163,7 +166,7 @@ pub async fn handle(encoded: &str) -> ImageResult {
 
     let encoded_for_header = BASE64.encode(target_url.as_bytes());
     let mut status = 502u16;
-    let mut data: Vec<u8> = Vec::new();
+    let mut data: Bytes = Bytes::new();
 
     for hop in crate::network::edge::expand_upstreams(upstreams) {
         let resp = match state
@@ -185,7 +188,7 @@ pub async fn handle(encoded: &str) -> ImageResult {
             continue;
         }
         match resp.bytes().await {
-            Ok(b) => data = b.to_vec(),
+            Ok(b) => data = b,
             Err(_) => {
                 hop.note(false);
                 continue;
@@ -206,6 +209,7 @@ pub async fn handle(encoded: &str) -> ImageResult {
 
     if status == 200 && !data.is_empty() && content_type.starts_with("image/") {
         let path_clone = path.clone();
+        // Bytes::clone is a refcount bump, not an image-sized copy.
         let data_clone = data.clone();
         tokio::spawn(async move {
             if let Err(e) = write_atomic(&path_clone, &data_clone).await {
@@ -240,9 +244,10 @@ async fn dir_size(path: &Path) -> u64 {
             if ft.is_dir() {
                 stack.push(entry.path());
             } else if ft.is_file()
-                && let Ok(meta) = entry.metadata().await {
-                    total = total.saturating_add(meta.len());
-                }
+                && let Ok(meta) = entry.metadata().await
+            {
+                total = total.saturating_add(meta.len());
+            }
         }
     }
     total
@@ -261,9 +266,10 @@ pub async fn image_cache_clear() -> Result<(), String> {
     };
     let dir = state.dir.clone();
     if let Err(e) = fs::remove_dir_all(&dir).await
-        && e.kind() != std::io::ErrorKind::NotFound {
-            return Err(e.to_string());
-        }
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.to_string());
+    }
     fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     Ok(())
 }

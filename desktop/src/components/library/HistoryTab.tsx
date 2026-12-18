@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { art, dur } from '../../lib/formatters';
 import { useHistory, useInfiniteScroll } from '../../lib/hooks';
@@ -18,6 +18,18 @@ export const HistoryTab = React.memo(function HistoryTab() {
     !!historyQuery.isFetchingNextPage,
     historyQuery.fetchNextPage,
   );
+  // Converting each entry into a Track and formatting its date label on every
+  // virtual-row render/scroll-remount burned Intl formatting plus object churn;
+  // do it once per page batch instead.
+  const rows = useMemo(
+    () =>
+      entries.map((entry) => ({
+        entry,
+        track: historyEntryToTrack(entry),
+        playedLabel: new Date(entry.playedAt).toLocaleString(),
+      })),
+    [entries],
+  );
 
   return (
     <div className="min-h-[400px]">
@@ -27,19 +39,18 @@ export const HistoryTab = React.memo(function HistoryTab() {
         </div>
       ) : entries.length > 0 ? (
         <VirtualList
-          items={entries}
+          items={rows}
           rowHeight={56}
           overscan={10}
           className="flex flex-col"
-          disabled={entries.length < 60}
-          getItemKey={(entry) => entry.id}
-          renderItem={(entry) => {
-            const track = historyEntryToTrack(entry);
+          disabled={rows.length < 60}
+          getItemKey={(row) => row.entry.id}
+          renderItem={({ entry, track, playedLabel }) => {
             return (
               <div
                 className="group flex h-14 items-center gap-3 border-b border-white/[0.04] px-4 transition-colors hover:bg-white/[0.04]"
                 onContextMenu={trackMenuHandler(track)}
-                title={new Date(entry.playedAt).toLocaleString()}
+                title={playedLabel}
               >
                 <button
                   type="button"

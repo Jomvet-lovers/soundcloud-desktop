@@ -1,5 +1,8 @@
 use std::net::SocketAddr;
 
+use bytes::Bytes;
+use futures_util::stream;
+use tokio::io::AsyncReadExt;
 use warp::Filter;
 use warp::hyper::Body;
 
@@ -38,15 +41,34 @@ fn routes() -> impl Filter<Extract = impl warp::Reply, Error = warp::Rejection> 
             .and(warp::path::tail())
             .and_then(|tail: warp::path::Tail| async move {
                 let token = tail.as_str();
-                match upload_grants::read_grant(token).await {
-                    Ok((data, grant)) => Ok::<_, warp::Rejection>(
-                        upload_response(200)
-                            .header("Content-Type", &grant.content_type)
-                            .header("Content-Length", data.len())
-                            .header("Cache-Control", "no-store")
-                            .body(Body::from(data))
-                            .unwrap(),
-                    ),
+                match upload_grants::open_grant_stream(token).await {
+                    Ok((file, len, grant)) => {
+                        // Stream the upload file instead of loading up to
+                        // 500 MB into a Vec before the first byte is sent.
+                        let body = stream::unfold(
+                            (file, vec![0u8; 64 * 1024]),
+                            |(mut file, mut buf)| async move {
+                                match file.read(&mut buf).await {
+                                    Ok(0) => None,
+                                    Ok(n) => Some((
+                                        Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(
+                                            &buf[..n],
+                                        )),
+                                        (file, buf),
+                                    )),
+                                    Err(e) => Some((Err(e), (file, buf))),
+                                }
+                            },
+                        );
+                        Ok::<_, warp::Rejection>(
+                            upload_response(200)
+                                .header("Content-Type", &grant.content_type)
+                                .header("Content-Length", len)
+                                .header("Cache-Control", "no-store")
+                                .body(Body::wrap_stream(body))
+                                .unwrap(),
+                        )
+                    }
                     Err(error) => Ok::<_, warp::Rejection>(
                         upload_response(error.status())
                             .header("Content-Type", "text/plain")

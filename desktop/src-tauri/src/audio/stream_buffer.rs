@@ -219,6 +219,10 @@ pub struct StreamClaim {
 }
 
 impl StreamClaim {
+    /// Cap preallocation so a bogus/absent Content-Length cannot reserve
+    /// hundreds of MB upfront; real tracks are a few MB.
+    const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+
     pub fn start(&self, total: Option<u64>, quality: &'static str, source: &'static str) {
         let mut inner = self.buffer.lock();
         if inner.generation != self.generation {
@@ -227,6 +231,15 @@ impl StreamClaim {
         inner.total = total;
         inner.quality = Some(quality);
         inner.source = Some(source);
+        // Reserve once from Content-Length rather than growing from zero with
+        // repeated large reallocations while the body streams in.
+        if let Some(len) = total {
+            let want = (len as usize).min(Self::MAX_PREALLOC_BYTES);
+            let additional = want.saturating_sub(inner.data.len());
+            if additional > 0 && inner.data.capacity() < want {
+                inner.data.reserve(additional);
+            }
+        }
     }
 
     pub fn push(&self, chunk: &[u8]) {
@@ -375,7 +388,7 @@ fn moov_before_mdat(head: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{early_start_container, moov_before_mdat, StreamBuffer};
+    use super::{StreamBuffer, early_start_container, moov_before_mdat};
 
     /// A reader that is gone must not block the next response from taking the
     /// mirror: the count used to only grow, so one early start disabled the
@@ -450,15 +463,30 @@ mod tests {
 
     #[test]
     fn mp3_and_adts_are_eligible() {
-        assert_eq!(early_start_container(b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00"), Some("mp3"));
-        assert_eq!(early_start_container(b"\xff\xfb\x90\x64\x00\x00\x00\x00\x00\x00\x00\x00"), Some("mpeg"));
-        assert_eq!(early_start_container(b"\xff\xf1\x50\x80\x00\x00\x00\x00\x00\x00\x00\x00"), Some("mpeg"));
+        assert_eq!(
+            early_start_container(b"ID3\x04\x00\x00\x00\x00\x00\x00\x00\x00"),
+            Some("mp3")
+        );
+        assert_eq!(
+            early_start_container(b"\xff\xfb\x90\x64\x00\x00\x00\x00\x00\x00\x00\x00"),
+            Some("mpeg")
+        );
+        assert_eq!(
+            early_start_container(b"\xff\xf1\x50\x80\x00\x00\x00\x00\x00\x00\x00\x00"),
+            Some("mpeg")
+        );
     }
 
     #[test]
     fn other_containers_keep_the_full_wait_path() {
-        assert_eq!(early_start_container(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00"), None);
-        assert_eq!(early_start_container(b"fLaC\x00\x00\x00\x22\x00\x00\x00\x00"), None);
+        assert_eq!(
+            early_start_container(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00"),
+            None
+        );
+        assert_eq!(
+            early_start_container(b"fLaC\x00\x00\x00\x22\x00\x00\x00\x00"),
+            None
+        );
         assert_eq!(early_start_container(b"RIFF\x24\x00\x00\x00WAVEfmt "), None);
     }
 }

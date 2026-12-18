@@ -199,12 +199,25 @@ function schedulePersist() {
 
   const path = indexPath(accountId);
   const scheduledGeneration = generation;
-  persistTimer = setTimeout(() => {
+  const run = () => {
     persistTimer = null;
     if (!indexCache || scheduledGeneration !== generation) return;
 
-    writeIndex(path, indexCache);
-  }, 120);
+    // Serialize in idle time: for a large library this stringify is the
+    // expensive part and landing it right after a scroll stops caused a hitch.
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      window.requestIdleCallback(
+        () => {
+          if (!indexCache || scheduledGeneration !== generation) return;
+          writeIndex(path, indexCache);
+        },
+        { timeout: 1500 },
+      );
+    } else {
+      writeIndex(path, indexCache);
+    }
+  };
+  persistTimer = setTimeout(run, 250);
 }
 
 /**

@@ -33,51 +33,60 @@ pub fn audio_clear_comments_timeline(state: State<'_, AudioState>) {
 }
 
 pub fn process_lyrics_timeline(handle: &crate::rt::AppHandle, state: &AudioState, pos_secs: f64) {
-    let mut timeline = state.lyrics_timeline.lock().unwrap();
-    let Some(timeline) = timeline.as_mut() else {
-        return;
+    let next_active = {
+        let mut timeline = state.lyrics_timeline.lock().unwrap();
+        let Some(timeline) = timeline.as_mut() else {
+            return;
+        };
+
+        // Lines are sorted: binary search instead of a reverse linear scan at
+        // 10 Hz, and release the mutex before emitting to the frontend.
+        let next_active = timeline
+            .lines
+            .partition_point(|line| line.time_secs <= pos_secs)
+            .checked_sub(1);
+
+        if timeline.active_index == next_active {
+            return;
+        }
+        timeline.active_index = next_active;
+        next_active
     };
 
-    let mut next_active = None;
-    for (index, line) in timeline.lines.iter().enumerate().rev() {
-        if line.time_secs <= pos_secs {
-            next_active = Some(index);
-            break;
-        }
-    }
-
-    if timeline.active_index != next_active {
-        timeline.active_index = next_active;
-        handle
-            .emit("lyrics:active_line", next_active.map(|index| index as i64))
-            .ok();
-    }
+    handle
+        .emit("lyrics:active_line", next_active.map(|index| index as i64))
+        .ok();
 }
 
 pub fn process_comments_timeline(handle: &crate::rt::AppHandle, state: &AudioState, pos_secs: f64) {
-    let mut timeline = state.comments_timeline.lock().unwrap();
-    let Some(timeline) = timeline.as_mut() else {
-        return;
-    };
-
     let current_ms = (pos_secs * 1000.0).max(0.0) as u64;
-
-    while timeline.next_index > 0
-        && timeline.comments[timeline.next_index - 1].timestamp_ms > current_ms + 2_000
+    let mut to_emit = Vec::new();
     {
-        timeline.next_index -= 1;
-    }
+        let mut timeline = state.comments_timeline.lock().unwrap();
+        let Some(timeline) = timeline.as_mut() else {
+            return;
+        };
 
-    while timeline.next_index < timeline.comments.len() {
-        let comment = &timeline.comments[timeline.next_index];
-        if comment.timestamp_ms + 2_000 < current_ms {
+        while timeline.next_index > 0
+            && timeline.comments[timeline.next_index - 1].timestamp_ms > current_ms + 2_000
+        {
+            timeline.next_index -= 1;
+        }
+
+        while timeline.next_index < timeline.comments.len() {
+            let comment = &timeline.comments[timeline.next_index];
+            if comment.timestamp_ms + 2_000 < current_ms {
+                timeline.next_index += 1;
+                continue;
+            }
+            if comment.timestamp_ms > current_ms + 2_000 {
+                break;
+            }
+            to_emit.push(comment.clone());
             timeline.next_index += 1;
-            continue;
         }
-        if comment.timestamp_ms > current_ms + 2_000 {
-            break;
-        }
-        handle.emit("comments:show", comment.clone()).ok();
-        timeline.next_index += 1;
+    }
+    for comment in to_emit {
+        handle.emit("comments:show", comment).ok();
     }
 }

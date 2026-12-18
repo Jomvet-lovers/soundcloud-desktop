@@ -8,7 +8,7 @@ use tauri::{Emitter, Url};
 use crate::rt::{AppHandle, WebviewWindow};
 
 use super::{
-    HOME, LANE, POLL, SEQ, cookies_safe, current_writer_window, eval, json_string, prepared_window,
+    HOME, LANE, SEQ, cookies_safe, current_writer_window, eval, json_string, prepared_window,
 };
 
 const UPLOAD_CHANNEL: &str = "scu";
@@ -34,8 +34,13 @@ pub enum UploadEvent {
     Started,
     Progress(u8),
     /// `DONE:<n>`: the response body was split into `<n>` chunk cookies.
-    Chunks { total: usize },
-    Done { status: u16, payload: String },
+    Chunks {
+        total: usize,
+    },
+    Done {
+        status: u16,
+        payload: String,
+    },
     Failed(String),
     Aborted,
 }
@@ -77,9 +82,12 @@ pub fn parse_upload_event(value: &str) -> Option<UploadEvent> {
 fn read_upload_cookies(window: &WebviewWindow) -> Option<Vec<(String, String)>> {
     let url: Url = HOME.parse().ok()?;
     let cookies = cookies_safe(window, url)?;
+    // Only the upload protocol's cookies matter here; cloning every SoundCloud
+    // session/challenge cookie on each 300 ms poll was a lot of allocation churn.
     Some(
         cookies
             .iter()
+            .filter(|c| c.name().starts_with(UPLOAD_CHANNEL))
             .map(|c| (c.name().to_string(), c.value().to_string()))
             .collect(),
     )
@@ -121,8 +129,22 @@ fn join_upload_chunks(chunks: &[(usize, String)]) -> String {
 }
 
 /// A `DONE:<total>` marker only completes once every index `0..total` exists.
+/// `chunks` comes from `upload_chunks`, which sorts by index; the test still
+/// passes an unsorted slice, so check membership with a set-free scan.
 fn chunks_complete(total: usize, chunks: &[(usize, String)]) -> bool {
-    (0..total).all(|index| chunks.iter().any(|(chunk, _)| *chunk == index))
+    if total == 0 {
+        return true;
+    }
+    if chunks.len() < total {
+        return false;
+    }
+    let mut seen = vec![false; total];
+    for (index, _) in chunks {
+        if *index < total {
+            seen[*index] = true;
+        }
+    }
+    seen.into_iter().all(|found| found)
 }
 
 /// Expire every `scu*` cookie in the writer jar (`scu<seq>`, `scu<seq>-<i>`,
@@ -357,11 +379,7 @@ fn stall_reason(
 /// `None` while an event has been observed or the start window is still open.
 /// A channel that never carries an event (for example, because the browser
 /// rejected every cookie name) fails here instead of at `UPLOAD_TIMEOUT`.
-fn start_timeout_reason(
-    seen_event: bool,
-    now: Instant,
-    started: Instant,
-) -> Option<&'static str> {
+fn start_timeout_reason(seen_event: bool, now: Instant, started: Instant) -> Option<&'static str> {
     if seen_event || now.duration_since(started) < UPLOAD_START_TIMEOUT {
         return None;
     }
@@ -417,7 +435,9 @@ pub async fn do_upload(
     let mut seen_event = false;
     let base_name = format!("{UPLOAD_CHANNEL}{seq}");
     loop {
-        tokio::time::sleep(POLL).await;
+        // Progress events arrive at most a few times per second; polling the
+        // cookie jar every 150 ms for a 30-minute upload was mostly waste.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let now = Instant::now();
         if let Some(cookies) = read_upload_cookies(&window) {
             let base = cookies
@@ -502,8 +522,8 @@ mod tests {
 
     use super::{
         UPLOAD_CHUNK_MAX, UPLOAD_STALL, UPLOAD_START_TIMEOUT, UPLOAD_TIMEOUT, UploadEvent,
-        build_upload_js, chunks_complete, join_upload_chunks, parse_upload_event,
-        stall_reason, start_timeout_reason, upload_chunks, upload_status,
+        build_upload_js, chunks_complete, join_upload_chunks, parse_upload_event, stall_reason,
+        start_timeout_reason, upload_chunks, upload_status,
     };
 
     #[test]
@@ -582,10 +602,7 @@ mod tests {
     fn parses_chunks_in_index_order_and_joins_them() {
         let cookies = vec![cookie("scu12-1", "def"), cookie("scu12-0", "abc")];
         let chunks = upload_chunks(&cookies, 12);
-        assert_eq!(
-            chunks,
-            vec![(0, "abc".to_string()), (1, "def".to_string())]
-        );
+        assert_eq!(chunks, vec![(0, "abc".to_string()), (1, "def".to_string())]);
         assert_eq!(join_upload_chunks(&chunks), "abcdef");
     }
 
@@ -593,7 +610,10 @@ mod tests {
     fn decodes_once_after_joining_chunks() {
         // The split can land inside a %XX escape, so a chunk must not be
         // decoded before the concatenation.
-        let cookies = vec![cookie("scu12-0", "%7"), cookie("scu12-1", "B%22id%22%3A1%7D")];
+        let cookies = vec![
+            cookie("scu12-0", "%7"),
+            cookie("scu12-1", "B%22id%22%3A1%7D"),
+        ];
         let chunks = upload_chunks(&cookies, 12);
         assert_eq!(join_upload_chunks(&chunks), r#"{"id":1}"#);
     }
@@ -625,7 +645,11 @@ mod tests {
         let started = Instant::now();
         assert_eq!(stall_reason(None, started, started), None);
         assert_eq!(
-            stall_reason(None, started + UPLOAD_STALL + Duration::from_secs(1), started),
+            stall_reason(
+                None,
+                started + UPLOAD_STALL + Duration::from_secs(1),
+                started
+            ),
             None
         );
     }

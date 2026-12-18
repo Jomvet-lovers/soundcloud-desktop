@@ -118,7 +118,6 @@ export const LiveWaveform = React.memo(
     const rootRef = useRef<HTMLDivElement>(null);
     const mutedRef = useRef<HTMLCanvasElement>(null);
     const accentRef = useRef<HTMLCanvasElement>(null);
-    const hintRef = useRef<HTMLDivElement>(null);
 
     useEffect(() => {
       // Muted-lane ink is read from CSS (canvas cannot resolve var()), so a
@@ -177,20 +176,25 @@ export const LiveWaveform = React.memo(
 
     useEffect(() => {
       const span = waveSpanMs / 1000;
+      const root = rootRef.current;
       if (!isCurrent) {
-        if (rootRef.current) rootRef.current.style.setProperty('--sw-progress', '0%');
-        if (hintRef.current) hintRef.current.style.left = '0%';
+        if (root) root.style.setProperty('--sw-progress', '0%');
         return;
       }
+      let lastPct = -1;
       const tick = () => {
         const t = getCurrentTime();
         // The bars span the track's full duration, so the playhead rides that
         // too — on a preview it stops where the playable part ends instead of
         // sweeping the whole wave.
         const d = span > 0 ? span : getDuration();
-        const pct = d > 0 ? Math.min(100, Math.max(0, (t / d) * 100)) : 0;
-        if (rootRef.current) rootRef.current.style.setProperty('--sw-progress', `${pct}%`);
-        if (hintRef.current) hintRef.current.style.left = `${pct}%`;
+        const raw = d > 0 ? Math.min(100, Math.max(0, (t / d) * 100)) : 0;
+        // Quantize to 0.05% (~0.15 s of a 5-minute track): the 10 Hz tick only
+        // needs to touch style when the playhead actually moved a visible step.
+        const pct = Math.round(raw * 20) / 20;
+        if (pct === lastPct) return;
+        lastPct = pct;
+        if (root) root.style.setProperty('--sw-progress', `${pct}%`);
       };
       tick();
       return subscribe(tick);
@@ -262,10 +266,9 @@ export const LiveWaveform = React.memo(
         {isCurrent && (
           <div className="pointer-events-none absolute inset-y-0 left-0 right-10">
             <div
-              ref={hintRef}
               className="absolute top-0 bottom-0 w-[2px]"
               style={{
-                left: '0%',
+                left: 'var(--sw-progress, 0%)',
                 transform: 'translateX(-50%)',
                 background: 'color-mix(in srgb, var(--ov-ink) 50%, transparent)',
               }}

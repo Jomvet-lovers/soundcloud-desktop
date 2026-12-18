@@ -1,20 +1,5 @@
 import { memo } from 'react';
-import {
-  siApplemusic,
-  siBandcamp,
-  siDiscogs,
-  siFacebook,
-  siGenius,
-  siInstagram,
-  siLastdotfm,
-  siMusicbrainz,
-  siSoundcloud,
-  siSpotify,
-  siTiktok,
-  siWikipedia,
-  siX,
-  siYoutube,
-} from 'simple-icons';
+import { BRAND_ICON_PATHS } from '../../lib/brand-icons';
 import { ExternalLink, Globe, LinkIcon } from '../../lib/icons';
 
 const Brand = memo(
@@ -28,21 +13,21 @@ const Brand = memo(
 type Spec = { d?: string; lucide?: 'globe' | 'link' | 'external'; tone: string };
 
 const NETWORKS: Record<string, Spec> = {
-  instagram: { d: siInstagram.path, tone: '#e1306c' },
-  twitter: { d: siX.path, tone: '#ffffff' },
-  x: { d: siX.path, tone: '#ffffff' },
-  youtube: { d: siYoutube.path, tone: '#ff0033' },
-  soundcloud: { d: siSoundcloud.path, tone: '#ff5500' },
-  spotify: { d: siSpotify.path, tone: '#1ed760' },
-  apple_music: { d: siApplemusic.path, tone: '#fa57c1' },
-  bandcamp: { d: siBandcamp.path, tone: '#629aa9' },
-  tiktok: { d: siTiktok.path, tone: '#ffffff' },
-  discogs: { d: siDiscogs.path, tone: '#dadada' },
-  lastfm: { d: siLastdotfm.path, tone: '#d51007' },
-  genius: { d: siGenius.path, tone: '#ffff64' },
-  musicbrainz: { d: siMusicbrainz.path, tone: '#ba478f' },
-  facebook: { d: siFacebook.path, tone: '#1877f2' },
-  wikipedia: { d: siWikipedia.path, tone: '#ffffff' },
+  instagram: { d: BRAND_ICON_PATHS.instagram, tone: '#e1306c' },
+  twitter: { d: BRAND_ICON_PATHS.x, tone: '#ffffff' },
+  x: { d: BRAND_ICON_PATHS.x, tone: '#ffffff' },
+  youtube: { d: BRAND_ICON_PATHS.youtube, tone: '#ff0033' },
+  soundcloud: { d: BRAND_ICON_PATHS.soundcloud, tone: '#ff5500' },
+  spotify: { d: BRAND_ICON_PATHS.spotify, tone: '#1ed760' },
+  apple_music: { d: BRAND_ICON_PATHS.applemusic, tone: '#fa57c1' },
+  bandcamp: { d: BRAND_ICON_PATHS.bandcamp, tone: '#629aa9' },
+  tiktok: { d: BRAND_ICON_PATHS.tiktok, tone: '#ffffff' },
+  discogs: { d: BRAND_ICON_PATHS.discogs, tone: '#dadada' },
+  lastfm: { d: BRAND_ICON_PATHS.lastdotfm, tone: '#d51007' },
+  genius: { d: BRAND_ICON_PATHS.genius, tone: '#ffff64' },
+  musicbrainz: { d: BRAND_ICON_PATHS.musicbrainz, tone: '#ba478f' },
+  facebook: { d: BRAND_ICON_PATHS.facebook, tone: '#1877f2' },
+  wikipedia: { d: BRAND_ICON_PATHS.wikipedia, tone: '#ffffff' },
   personal: { lucide: 'globe', tone: '#ffffff' },
 };
 

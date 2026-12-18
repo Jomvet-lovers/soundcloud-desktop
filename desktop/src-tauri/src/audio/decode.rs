@@ -13,9 +13,9 @@ use crate::audio::analyser::{AnalyserBuffer, AnalyserSource};
 use crate::audio::eq::{EqSource, GainSource};
 use crate::audio::resample::{ResampleSource, SpeedSource};
 use crate::audio::types::{
-    ChannelCount, EqParams, SampleRate, NORMALIZATION_ANALYSIS_SAMPLES,
-    NORMALIZATION_BLOCK_SAMPLES, NORMALIZATION_MAX_ATTENUATION_DB, NORMALIZATION_MAX_BOOST_DB,
-    NORMALIZATION_TARGET_PEAK, NORMALIZATION_TARGET_RMS,
+    ChannelCount, EqParams, NORMALIZATION_ANALYSIS_SAMPLES, NORMALIZATION_BLOCK_SAMPLES,
+    NORMALIZATION_MAX_ATTENUATION_DB, NORMALIZATION_MAX_BOOST_DB, NORMALIZATION_TARGET_PEAK,
+    NORMALIZATION_TARGET_RMS, SampleRate,
 };
 
 const NORMALIZATION_CACHE_VERSION: u8 = 2;
@@ -33,8 +33,11 @@ struct OpusSource<R: std::io::Read + std::io::Seek> {
     reader: ogg::reading::PacketReader<R>,
     decoder: audiopus::coder::Decoder,
     channels: ChannelCount,
+    /// Reused max-size decode buffer (5760 samples/channel = 120 ms at 48 kHz).
+    /// Decoding straight into it avoids a ~46 KB allocation per Opus packet.
     buffer: Vec<f32>,
     buf_pos: usize,
+    buf_len: usize,
     serial: u32,
     pre_skip: usize,
     samples_skipped: usize,
@@ -78,12 +81,14 @@ impl<R: std::io::Read + std::io::Seek> OpusSource<R> {
 
         let channel_count = if ch_count == 1 { 1u16 } else { 2u16 };
 
+        let channels = channel_count as usize;
         Ok(Self {
             reader,
             decoder,
             channels: NonZero::new(channel_count).unwrap(),
-            buffer: Vec::new(),
+            buffer: vec![0.0f32; 5760 * channels],
             buf_pos: 0,
+            buf_len: 0,
             serial,
             pre_skip: pre_skip * channel_count as usize,
             samples_skipped: 0,
@@ -98,23 +103,23 @@ impl<R: std::io::Read + std::io::Seek> OpusSource<R> {
                         continue;
                     }
                     let channels = self.channels.get() as usize;
-                    let mut buf = vec![0f32; 5760 * channels];
-                    match self.decoder.decode_float(Some(&pkt.data), &mut buf, false) {
+                    match self
+                        .decoder
+                        .decode_float(Some(&pkt.data), &mut self.buffer, false)
+                    {
                         Ok(samples_per_ch) => {
                             let total = samples_per_ch * channels;
-                            buf.truncate(total);
-
+                            let mut start = 0usize;
                             if self.samples_skipped < self.pre_skip {
                                 let skip = (self.pre_skip - self.samples_skipped).min(total);
                                 self.samples_skipped += skip;
                                 if skip >= total {
                                     continue;
                                 }
-                                self.buffer = buf[skip..].to_vec();
-                            } else {
-                                self.buffer = buf;
+                                start = skip;
                             }
-                            self.buf_pos = 0;
+                            self.buf_pos = start;
+                            self.buf_len = total;
                             return true;
                         }
                         Err(_) => continue,
@@ -130,7 +135,7 @@ impl<R: std::io::Read + std::io::Seek> Iterator for OpusSource<R> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        if self.buf_pos >= self.buffer.len() && !self.decode_next_packet() {
+        if self.buf_pos >= self.buf_len && !self.decode_next_packet() {
             return None;
         }
         let sample = self.buffer[self.buf_pos];
@@ -172,7 +177,7 @@ impl<R: std::io::Read + std::io::Seek> Source for OpusSource<R> {
                             underlying_source: "opus decoder reinit failed",
                         },
                     )?;
-                self.buffer.clear();
+                self.buf_len = 0;
                 self.buf_pos = 0;
                 self.samples_skipped = self.pre_skip;
                 Ok(())

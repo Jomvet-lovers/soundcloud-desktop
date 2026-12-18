@@ -50,6 +50,33 @@ function useAudioClock() {
   return state;
 }
 
+/** Seek bar + time readouts. Isolated so the ~5 Hz clock updates only repaint
+ *  this small subtree instead of the whole now-playing bar (buttons, track
+ *  meta, popovers, volume slider). */
+const PlaybackProgress = React.memo(function PlaybackProgress({ disabled }: { disabled: boolean }) {
+  const { time, duration } = useAudioClock();
+  return (
+    <div className="flex w-full items-center gap-2">
+      <span className="w-10 text-right font-mono text-[10.5px] tabular-nums text-white/40">
+        {formatTime(time)}
+      </span>
+      <RangeSlider
+        ariaLabel={'Seek'}
+        min={0}
+        max={Math.max(duration, 0)}
+        step={1}
+        value={Math.min(time, duration || 0)}
+        disabled={disabled || duration <= 0}
+        onChange={seek}
+        className="w-full"
+      />
+      <span className="w-10 font-mono text-[10.5px] tabular-nums text-white/40">
+        {formatTime(duration)}
+      </span>
+    </div>
+  );
+});
+
 function TrackMeta({ track }: { track: Track }) {
   const displayTitle = useDisplayTitle(track);
   const artistDisplay = useArtistDisplay(track);
@@ -122,7 +149,6 @@ export const NowPlayingBar = React.memo(function NowPlayingBar({
       setVolume: s.setVolume,
     })),
   );
-  const { time, duration } = useAudioClock();
   const artwork = art(currentTrack?.artwork_url, 't200x200');
   const repeatTitle =
     repeat === 'off' ? 'Repeat off' : repeat === 'one' ? 'Repeat one' : 'Repeat all';
@@ -234,24 +260,7 @@ export const NowPlayingBar = React.memo(function NowPlayingBar({
           </button>
         </div>
 
-        <div className="flex w-full items-center gap-2">
-          <span className="w-10 text-right font-mono text-[10.5px] tabular-nums text-white/40">
-            {formatTime(time)}
-          </span>
-          <RangeSlider
-            ariaLabel={'Seek'}
-            min={0}
-            max={Math.max(duration, 0)}
-            step={1}
-            value={Math.min(time, duration || 0)}
-            disabled={!currentTrack || duration <= 0}
-            onChange={(v) => seek(v)}
-            className="w-full"
-          />
-          <span className="w-10 font-mono text-[10.5px] tabular-nums text-white/40">
-            {formatTime(duration)}
-          </span>
-        </div>
+        <PlaybackProgress disabled={!currentTrack} />
       </div>
 
       {/* Right: tuning, queue, EQ, volume */}
@@ -285,7 +294,7 @@ export const NowPlayingBar = React.memo(function NowPlayingBar({
           max={100}
           step={1}
           value={Math.min(volume, 100)}
-          onChange={(v) => setVolume(v)}
+          onChange={setVolume}
           className="w-24"
         />
       </div>

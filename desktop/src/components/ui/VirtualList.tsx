@@ -79,16 +79,22 @@ export function VirtualList<T>({
       ? `${virtualItems[0].index}:${virtualItems[virtualItems.length - 1].index}`
       : '';
 
+  // Callers usually pass inline arrow functions for prefetchUrn; reading it
+  // through a ref keeps this layout effect from re-running on every parent
+  // render just because the callback identity changed.
+  const prefetchRef = useRef(prefetchUrn);
+  prefetchRef.current = prefetchUrn;
+
   useLayoutEffect(() => {
     if (!visibleRange) return;
     const [first, last] = visibleRange.split(':').map(Number);
     const urns: string[] = [];
     for (let i = first; i <= last && i < items.length; i++) {
-      const urn = prefetchUrn?.(items[i]);
+      const urn = prefetchRef.current?.(items[i]);
       if (urn) urns.push(urn);
     }
     prefetchVisibleTracks(urns);
-  }, [visibleRange, items, prefetchUrn]);
+  }, [visibleRange, items]);
 
   if (disabled) {
     return (

@@ -97,7 +97,9 @@ export function getDownloadProgress(): number | null {
 function setDownloadProgress(value: number | null): void {
   if (downloadProgress === value) return;
   downloadProgress = value;
-  notify();
+  // No notify() here: progress events arrive ~100 times per download and the
+  // time-based subscribers (waveform, comments, Discord, progress bar) do not
+  // read getDownloadProgress(). Waking them for every 1% step was pure waste.
 }
 
 // Drag scrubbing fires an input event per pointer move. Each one used to become
@@ -681,7 +683,7 @@ function maybeHealEarlyEnd(): boolean {
   if (track.duration / 1000 < EARLY_END_MIN_EXPECTED_SEC) return false;
   if (cachedTime >= EARLY_END_PLAYED_SEC) return false;
   if (healedUrns.has(track.urn)) return false;
-  healedUrns.add(track.urn);
+  addBounded(healedUrns, track.urn);
   console.warn(
     `[Audio] ended after ${cachedTime.toFixed(1)}s of ${(track.duration / 1000).toFixed(0)}s — purging cache and refetching:`,
     track.urn,
@@ -1034,10 +1036,21 @@ function setNetworkLoad(active: boolean) {
   if (pending) prefetchVisibleTracks(pending);
 }
 
+/** Insert into a session set with a cap so repeated browsing cannot grow it forever. */
+function addBounded(set: Set<string>, value: string, limit = 600): void {
+  if (set.has(value)) return;
+  if (set.size >= limit) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
 export function preloadTrack(urn: string) {
   // A hover is a stronger signal than the viewport scan: drop the queued batch
   // so this request goes out first, and never duplicate it later.
-  hoverPrefetched.add(urn);
+  if (hoverPrefetched.has(urn)) return;
+  addBounded(hoverPrefetched, urn);
   if (viewportTimer) {
     clearTimeout(viewportTimer);
     viewportTimer = null;
@@ -1095,42 +1108,39 @@ export function prefetchVisibleTracks(urns: string[]) {
         hq,
       })),
     }).catch(console.error);
-    for (const urn of picked) viewportRequested.add(urn);
+    for (const urn of picked) addBounded(viewportRequested, urn);
   }, VIEWPORT_PREFETCH_DELAY_MS);
 }
 
+/** URNs of the upcoming three queue entries already sent to Rust. */
+let lastPreloadKey = '';
+
 export function preloadQueue() {
   const { queue, queueIndex } = usePlayerStore.getState();
-  const entries: Array<{
-    urn: string;
-    urls: string[];
-    downloadUrls: string[];
-    storageUrls: string[];
-    sessionId: string | null;
-    hq: boolean;
-    durationMs?: number;
-  }> = [];
-  const sessionId = getSessionId();
-  const hq = useSettingsStore.getState().highQualityStreaming;
-
+  const nextUrns: Track[] = [];
   for (let i = 1; i <= 3; i++) {
     const idx = queueIndex + i;
-    if (idx < queue.length) {
-      entries.push({
-        urn: queue[idx].urn,
-        urls: streamFallbackUrls(queue[idx].urn, hq),
-        downloadUrls: downloadFallbackUrls(queue[idx].urn, hq),
-        storageUrls: buildStorageUrls(queue[idx].urn),
-        sessionId,
-        hq,
-        durationMs: queue[idx].duration,
-      });
-    }
+    if (idx < queue.length) nextUrns.push(queue[idx]);
   }
+  // Store updates that only replace objects (metadata hydration, queue tweaks
+  // elsewhere) used to re-send the same preload batch on every change.
+  const key = `${queueIndex}\u0000${nextUrns.map((track) => track.urn).join('|')}`;
+  if (key === lastPreloadKey) return;
+  lastPreloadKey = key;
+  if (nextUrns.length === 0) return;
 
-  if (entries.length > 0) {
-    invoke('track_preload', { entries }).catch(console.error);
-  }
+  const sessionId = getSessionId();
+  const hq = useSettingsStore.getState().highQualityStreaming;
+  const entries = nextUrns.map((track) => ({
+    urn: track.urn,
+    urls: streamFallbackUrls(track.urn, hq),
+    downloadUrls: downloadFallbackUrls(track.urn, hq),
+    storageUrls: buildStorageUrls(track.urn),
+    sessionId,
+    hq,
+    durationMs: track.duration,
+  }));
+  invoke('track_preload', { entries }).catch(console.error);
 }
 
 usePlayerStore.subscribe((state, prev) => {

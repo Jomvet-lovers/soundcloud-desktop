@@ -29,11 +29,12 @@ export default defineConfig(async () => ({
           if (id.includes('@tanstack/react-query') || id.includes('@tanstack/react-virtual')) {
             return 'tanstack';
           }
-          if (id.includes('@dnd-kit')) return 'dnd-kit';
+          // @dnd-kit is only imported by lazy route chunks; forcing it into a
+          // manual chunk made the entry HTML modulepreload it on first paint.
+          // @tauri-apps is also intentionally left to automatic chunking so
+          // lazily imported plugins are not folded into a preloaded chunk.
           if (id.includes('@radix-ui')) return 'radix';
           if (id.includes('lucide-react') || id.includes('simple-icons')) return 'icons';
-          if (id.includes('react-markdown')) return 'markdown';
-          if (id.includes('@tauri-apps')) return 'tauri';
           if (
             id.includes('/node_modules/react/') ||
             id.includes('/node_modules/react-dom/') ||

@@ -15,8 +15,13 @@ import { rememberTracks } from './offline-index';
  * "likes to the end". Pass a STABLE ref to keep memo'd tiles happy.
  */
 export function useTrackPlay(track: Track, queue?: Track[] | (() => Track[]), onPlay?: () => void) {
-  const isThis = usePlayerStore((s) => s.currentTrack?.urn === track.urn);
-  const isThisPlaying = usePlayerStore((s) => s.currentTrack?.urn === track.urn && s.isPlaying);
+  // One store subscription instead of two: a numeric state keeps the snapshot
+  // referentially stable and halves selector calls per mounted row.
+  const playState = usePlayerStore((s) =>
+    s.currentTrack?.urn === track.urn ? (s.isPlaying ? 2 : 1) : 0,
+  );
+  const isThis = playState !== 0;
+  const isThisPlaying = playState === 2;
 
   const trackRef = useRef(track);
   const queueRef = useRef(queue);

@@ -531,12 +531,18 @@ export const usePlayerStore = create<PlayerState>()(
         set((s) => {
           const mergeTrack = (item: Track) =>
             item.urn === track.urn ? { ...item, ...track } : item;
-
+          // Keep the original array references when the URN is not in them:
+          // freshly mapped arrays wake every queue subscriber (queue panel,
+          // preload effect) even though nothing in the queue changed.
+          const inQueue = s.queue.some((item) => item.urn === track.urn);
+          const inOriginal = s.originalQueue?.some((item) => item.urn === track.urn) ?? false;
+          if (s.currentTrack?.urn !== track.urn && !inQueue && !inOriginal) return {};
           return {
             currentTrack:
               s.currentTrack?.urn === track.urn ? { ...s.currentTrack, ...track } : s.currentTrack,
-            queue: s.queue.map(mergeTrack),
-            originalQueue: s.originalQueue?.map(mergeTrack) ?? null,
+            queue: inQueue ? s.queue.map(mergeTrack) : s.queue,
+            originalQueue:
+              s.originalQueue && inOriginal ? s.originalQueue.map(mergeTrack) : s.originalQueue,
           };
         }),
 

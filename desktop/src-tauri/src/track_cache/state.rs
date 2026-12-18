@@ -9,12 +9,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
-use wreq::Url;
-use wreq::Client;
 use tauri::Emitter;
 use tokio::fs::File;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use wreq::Client;
+use wreq::Url;
 
 use crate::app::diagnostics::log_native;
 use crate::audio::stream_buffer::StreamBuffer;
@@ -515,10 +515,12 @@ fn dir_stats(dir: &Path) -> (u32, u64) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if let Ok(meta) = entry.metadata()
-                && meta.is_file() && is_audio_cache_file(&entry.path()) {
-                    count += 1;
-                    total += meta.len();
-                }
+                && meta.is_file()
+                && is_audio_cache_file(&entry.path())
+            {
+                count += 1;
+                total += meta.len();
+            }
         }
     }
     (count, total)
@@ -919,34 +921,37 @@ async fn write_body_to_cache(
             sniff.extend_from_slice(&chunk[..copy_len]);
         }
 
+        // Hand the chunk to the streaming decoder before awaiting the disk
+        // write so a slow flush cannot stall playback. A failed write below
+        // discards the temp file and the uncommitted claim rolls the mirror
+        // back via its Drop guard.
+        if let Some(claim) = claim.as_ref() {
+            claim.push(&chunk);
+        }
+
         if let Err(err) = writer.write_all(&chunk).await {
             temp_guard.discard().await;
             return Err(DownloadError::Fatal(format!("Cache write failed: {err}")));
         }
 
-        // Same bytes the decoder reads: the mirror is a tee of the cache write,
-        // never a second request.
-        if let Some(claim) = claim.as_ref() {
-            claim.push(&chunk);
-        }
-
         if let Some(app) = app_handle
-            && content_length > 0 {
-                let progress = total_size as f64 / content_length as f64;
-                if progress - emitted_progress >= PROGRESS_EMIT_STEP {
-                    emitted_progress = progress;
-                    let _ = app.emit(
-                        "track:download-progress",
-                        serde_json::json!({
-                            "urn": urn,
-                            "downloaded": total_size,
-                            "total": content_length,
-                            "progress": progress,
-                            "source": source.label(),
-                        }),
-                    );
-                }
+            && content_length > 0
+        {
+            let progress = total_size as f64 / content_length as f64;
+            if progress - emitted_progress >= PROGRESS_EMIT_STEP {
+                emitted_progress = progress;
+                let _ = app.emit(
+                    "track:download-progress",
+                    serde_json::json!({
+                        "urn": urn,
+                        "downloaded": total_size,
+                        "total": content_length,
+                        "progress": progress,
+                        "source": source.label(),
+                    }),
+                );
             }
+        }
     }
 
     // A body that ends before the declared length is a truncated download, not a
@@ -1002,10 +1007,11 @@ async fn write_body_to_cache(
     };
 
     if let Ok(meta) = tokio::fs::metadata(&final_path).await
-        && meta.len() >= MIN_AUDIO_SIZE {
-            temp_guard.discard().await;
-            return Ok(DownloadResult { path: final_path });
-        }
+        && meta.len() >= MIN_AUDIO_SIZE
+    {
+        temp_guard.discard().await;
+        return Ok(DownloadResult { path: final_path });
+    }
 
     match tokio::fs::rename(&temp_path, &final_path).await {
         Ok(()) => {
@@ -1095,10 +1101,11 @@ async fn write_bytes_to_cache(
     };
 
     if let Ok(meta) = tokio::fs::metadata(&final_path).await
-        && meta.len() >= MIN_AUDIO_SIZE {
-            temp_guard.discard().await;
-            return Ok(DownloadResult { path: final_path });
-        }
+        && meta.len() >= MIN_AUDIO_SIZE
+    {
+        temp_guard.discard().await;
+        return Ok(DownloadResult { path: final_path });
+    }
 
     match tokio::fs::rename(&temp_path, &final_path).await {
         Ok(()) => {
@@ -1669,7 +1676,8 @@ impl TrackCacheState {
         }
 
         let final_name = urn_to_filename(urn);
-        let clean_path = transcode::transcode_to_m4a(ffmpeg, &incoming, &dest_dir, &final_name).await?;
+        let clean_path =
+            transcode::transcode_to_m4a(ffmpeg, &incoming, &dest_dir, &final_name).await?;
 
         let probed = transcode::probe_duration_ms(ffmpeg, &clean_path).await;
 
@@ -1679,25 +1687,28 @@ impl TrackCacheState {
         // a preview, so accept it (align expected→actual) instead of looping.
         let mut accepted_expected = expected;
         if let (Some(actual), Some(exp)) = (probed, expected)
-            && !cached_duration_ok(actual, exp) {
-                let attempts = self.note_truncated(urn);
-                if attempts <= MAX_TRUNCATED_RETRIES {
-                    let line = format!(
-                        "[TrackCache] {urn} transcoded short ({actual}ms vs {exp}ms) — discarding (attempt {attempts})"
-                    );
-                    eprintln!("{line}");
-                    self.diag("WARN", line);
-                    tokio::fs::remove_file(&clean_path).await.ok();
-                    tokio::fs::remove_file(cache_metadata_path(&clean_path)).await.ok();
-                    self.remove_incoming(urn).await;
-                    return Ok(());
-                }
-                let line =
-                    format!("[TrackCache] {urn}: only a {actual}ms preview is available — keeping it");
+            && !cached_duration_ok(actual, exp)
+        {
+            let attempts = self.note_truncated(urn);
+            if attempts <= MAX_TRUNCATED_RETRIES {
+                let line = format!(
+                    "[TrackCache] {urn} transcoded short ({actual}ms vs {exp}ms) — discarding (attempt {attempts})"
+                );
                 eprintln!("{line}");
                 self.diag("WARN", line);
-                accepted_expected = probed; // stop flagging this file as truncated
+                tokio::fs::remove_file(&clean_path).await.ok();
+                tokio::fs::remove_file(cache_metadata_path(&clean_path))
+                    .await
+                    .ok();
+                self.remove_incoming(urn).await;
+                return Ok(());
             }
+            let line =
+                format!("[TrackCache] {urn}: only a {actual}ms preview is available — keeping it");
+            eprintln!("{line}");
+            self.diag("WARN", line);
+            accepted_expected = probed; // stop flagging this file as truncated
+        }
         self.clear_truncated(urn);
 
         let clean_meta = TrackCacheMetadata {
@@ -1718,7 +1729,9 @@ impl TrackCacheState {
     async fn remove_incoming(&self, urn: &str) {
         let path = self.incoming_file_path(urn);
         tokio::fs::remove_file(&path).await.ok();
-        tokio::fs::remove_file(cache_metadata_path(&path)).await.ok();
+        tokio::fs::remove_file(cache_metadata_path(&path))
+            .await
+            .ok();
     }
 
     /// Delete the raw file after a grace period, so a path just handed to the
@@ -1811,7 +1824,11 @@ impl TrackCacheState {
         if !resp.status().is_success() {
             return None;
         }
-        if resp.content_length().map(|l| l > MAX_COVER_BYTES).unwrap_or(false) {
+        if resp
+            .content_length()
+            .map(|l| l > MAX_COVER_BYTES)
+            .unwrap_or(false)
+        {
             return None;
         }
         let bytes = resp.bytes().await.ok()?;
@@ -1932,11 +1949,7 @@ impl TrackCacheState {
             let healthy = host_of(url)
                 .map(|h| self.storage_host_available(&h))
                 .unwrap_or(true);
-            if healthy {
-                0
-            } else {
-                1
-            }
+            if healthy { 0 } else { 1 }
         });
 
         // 1. Try storage `/redirect/...` URLs — fast 307 to presigned S3.
@@ -2158,7 +2171,10 @@ impl TrackCacheState {
                     Ok(r) => r,
                     Err(err) => {
                         hop.note(false);
-                        eprintln!("[TrackCache] storage {} failed for {urn}: {err}", hop.tier_label());
+                        eprintln!(
+                            "[TrackCache] storage {} failed for {urn}: {err}",
+                            hop.tier_label()
+                        );
                         continue;
                     }
                 };
@@ -2171,7 +2187,10 @@ impl TrackCacheState {
                 let status = resp.status();
                 if status.is_success() {
                     self.mark_storage_host_ok(&host);
-                    println!("[TrackCache] {urn} → storage stream ({host} via {})", hop.tier_label());
+                    println!(
+                        "[TrackCache] {urn} → storage stream ({host} via {})",
+                        hop.tier_label()
+                    );
                     match write_response_to_cache(
                         target_dir,
                         urn,
@@ -2802,7 +2821,7 @@ impl TrackCacheState {
         out
     }
 
-        /// Returns the number of bytes removed by this sweep (0 when skipped).
+    /// Returns the number of bytes removed by this sweep (0 when skipped).
     pub fn enforce_limit(&self, limit_mb: u64) -> u64 {
         if limit_mb == 0 {
             return 0;
@@ -2852,23 +2871,25 @@ impl TrackCacheState {
                 // for liked tracks, defeat the dedicated protected quota.
                 if is_incoming {
                     if let Some(urn) = filename_to_urn(&entry.file_name().to_string_lossy())
-                        && in_flight.contains(&urn) {
-                            continue;
-                        }
+                        && in_flight.contains(&urn)
+                    {
+                        continue;
+                    }
                     if read_cache_metadata(&path).map(|m| m.liked).unwrap_or(false) {
                         continue;
                     }
                 }
                 if let Ok(meta) = entry.metadata()
-                    && meta.is_file() {
-                        let size = meta.len();
-                        let accessed = meta
-                            .accessed()
-                            .or_else(|_| meta.modified())
-                            .unwrap_or(std::time::UNIX_EPOCH);
-                        total += size;
-                        files.push((path, size, accessed));
-                    }
+                    && meta.is_file()
+                {
+                    let size = meta.len();
+                    let accessed = meta
+                        .accessed()
+                        .or_else(|_| meta.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    total += size;
+                    files.push((path, size, accessed));
+                }
             }
         }
 
