@@ -84,9 +84,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The tagged commit on tag push; the input tag on workflow_dispatch
-          # (dispatch runs on the default branch).
-          ref: ${{ inputs.tag || github.ref_name }}
+          # workflow_dispatch checks out the dispatched commit itself, which is
+          # also the commit tauri-action will tag. Using inputs.tag here broke
+          # dispatches for new tags because that ref did not exist yet.
+          ref: ${{ github.sha }}
 
       - name: Install Linux dependencies
         # Same set as the rust job in ci.yml: tauri needs webkit2gtk, the audio
@@ -162,9 +163,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # workflow_dispatch builds the tagged commit, not the branch HEAD
-          # (dispatch runs on the default branch).
-          ref: ${{ inputs.tag || github.ref_name }}
+          # Build the dispatched commit (tag push: the tagged commit), not a
+          # ref that does not exist yet for a new workflow_dispatch tag.
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - uses: pnpm/action-setup@v4
@@ -292,9 +293,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # workflow_dispatch builds the tagged commit, not the branch HEAD
-          # (dispatch runs on the default branch).
-          ref: ${{ inputs.tag || github.ref_name }}
+          # Build the dispatched commit (tag push: the tagged commit), not a
+          # ref that does not exist yet for a new workflow_dispatch tag.
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Install system dependencies

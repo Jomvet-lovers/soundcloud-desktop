@@ -5195,7 +5195,7 @@ dependencies = [
 
 [[package]]
 name = "soundcloud-desktop"
-version = "8.4.19"
+version = "8.4.20"
 dependencies = [
  "audiopus",
  "base64 0.22.1",
